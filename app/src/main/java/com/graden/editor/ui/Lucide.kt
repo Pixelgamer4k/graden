@@ -54,6 +54,7 @@ object Lucide {
         icon("M8.5 7.5 v9 a0.7 0.7 0 0 0 1.1 0.57 L15.6 12.57 a0.7 0.7 0 0 0 0 -1.14 L9.6 6.93 A0.7 0.7 0 0 0 8.5 7.5 Z", "M4.9 7 h1.5 v10 h-1.5 Z", filled = true)
     }
     val ChevronDown by lazy { icon("M6 9 l6 6 l6 -6") }
+    val ChevronLeft by lazy { icon("M15 6 l-6 6 l6 6") }
     val ChevronRight by lazy { icon("M9 6 l6 6 l-6 6") }
     val Share by lazy { icon("M4 12 v7 a1 1 0 0 0 1 1 h14 a1 1 0 0 0 1 -1 v-7", "M16 6 l-4 -4 l-4 4", "M12 2 v13") }
     val Alert by lazy { icon("M10.3 3.9 L1.8 18 a2 2 0 0 0 1.7 3 h17 a2 2 0 0 0 1.7 -3 L13.7 3.9 a2 2 0 0 0 -3.4 0 Z", "M12 9 v4", "M12 17 h.01") }
@@ -83,6 +84,7 @@ object Lucide {
     val Volume by lazy { icon(Speaker, "M16 9 a5 5 0 0 1 0 6", "M19.36 18.36 a9 9 0 0 0 0 -12.73") }
     val VolumeX by lazy { icon(Speaker, "M22 9 l-6 6", "M16 9 l6 6") }
     val Plus by lazy { icon("M5 12 h14", "M12 5 v14") }
+    val Minus by lazy { icon("M5 12 h14") }
     val Magnet by lazy {
         icon("M6 15 l-4 -4 l6.75 -6.77 a7.79 7.79 0 0 1 11 11 L13 22 l-4 -4 l6.39 -6.36 a2.14 2.14 0 0 0 -3 -3 L6 15", "M5 8 l4 4", "M12 15 l4 4")
     }
@@ -101,6 +103,9 @@ object Lucide {
             "M14 7 l3 3", "M5 6 v4", "M19 14 v4", "M10 2 v2", "M7 8 H3", "M21 16 h-4", "M11 3 H9",
         )
     }
+    /** The clip starts here; the clip ends here. */
+    val TrimStart by lazy { icon("M5 4 v16", "M20 12 H10", "M14 8 l-4 4 l4 4") }
+    val TrimEnd by lazy { icon("M19 4 v16", "M4 12 H14", "M10 8 l4 4 l-4 4") }
     val Split by lazy { icon("M16 3 h5 v5", "M8 3 H3 v5", "M12 22 v-8.3 a4 4 0 0 0 -1.17 -2.87 L3 3", "M15 9 l6 -6") }
     val Trash by lazy {
         icon(
@@ -147,6 +152,8 @@ object Lucide {
         )
     }
     val RotateCcw by lazy { icon("M3 12 a9 9 0 1 0 9 -9 a9.75 9.75 0 0 0 -6.74 2.74 L3 8", "M3 3 v5 h5") }
+    /** Two overlapping circles: blend modes. */
+    val Blend by lazy { icon("M9 4 a6 6 0 1 0 0 12 a6 6 0 1 0 0 -12", "M15 8 a6 6 0 1 0 0 12 a6 6 0 1 0 0 -12") }
     val Copy by lazy { icon(rect(8f, 8f, 14f, 14f, 2f), "M4 16 a2 2 0 0 1 -2 -2 V4 a2 2 0 0 1 2 -2 h10 a2 2 0 0 1 2 2") }
 
     val AnimIn by lazy { icon("M15 3 h4 a2 2 0 0 1 2 2 v14 a2 2 0 0 1 -2 2 h-4", "M10 17 l5 -5 l-5 -5", "M15 12 H3") }

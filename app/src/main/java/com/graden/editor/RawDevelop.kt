@@ -557,7 +557,9 @@ void main() {
                 setInteger(MediaFormat.KEY_BIT_RATE, 192_000 * a.channels / 2)
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
             }
-            val c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            val leadIn = AudioCodecs.leadIn(a.rate, a.channels)
+            var pad = leadIn.pad
+            val c = AudioCodecs.aacEncoder()
             c.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             c.start()
             // Sound that started before the first frame is cut; sound that started after waits for its moment.
@@ -578,6 +580,13 @@ void main() {
                     val i = c.dequeueInputBuffer(5_000)
                     if (i >= 0) {
                         val b = c.getInputBuffer(i)!!
+                        if (pad > 0) {
+                            val k = min(pad, b.capacity() / (2 * a.channels))
+                            repeat(k * a.channels) { b.putShort(0) }
+                            c.queueInputBuffer(i, 0, k * 2 * a.channels, 0L, 0)
+                            pad -= k
+                            continue
+                        }
                         val n = min((a.samples.size - pos), b.capacity() / 2 / a.channels * a.channels)
                         val us = startUs + (pos - skip).toLong() / a.channels * 1_000_000L / a.rate
                         if (n <= 0) { c.queueInputBuffer(i, 0, 0, us, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inDone = true }
@@ -593,7 +602,7 @@ void main() {
                 val b = c.getOutputBuffer(o)!!
                 if (bi.size > 0 && bi.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
                     val cp = ByteBuffer.allocate(bi.size); b.position(bi.offset); b.limit(bi.offset + bi.size); cp.put(b); cp.flip()
-                    out += cp to MediaCodec.BufferInfo().apply { set(0, bi.size, bi.presentationTimeUs, bi.flags) }
+                    leadIn.next()?.let { at -> out += cp to MediaCodec.BufferInfo().apply { set(0, bi.size, startUs + at, bi.flags) } }
                 }
                 val eos = bi.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                 c.releaseOutputBuffer(o, false)

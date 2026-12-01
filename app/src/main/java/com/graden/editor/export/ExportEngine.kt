@@ -566,8 +566,18 @@ class ExportEngine(
         }
     }
 
-    /** Copies the finished file into Movies/Graden, where the gallery and other apps find it. */
+    /** Copies the finished file into the folder chosen for exports, else Movies/Graden, where the gallery and other apps find it. */
     private fun saveToGallery(f: File): Uri {
+        ExportFolder.tree(context)?.let { tree ->
+            val r = runCatching {
+                val parent = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, android.provider.DocumentsContract.getTreeDocumentId(tree))
+                val doc = android.provider.DocumentsContract.createDocument(context.contentResolver, parent, s.container.mime, "${s.fileName}.${s.container.ext}")
+                    ?: error("Could not create the file in the chosen folder")
+                context.contentResolver.openOutputStream(doc)!!.use { out -> f.inputStream().use { it.copyTo(out, 1 shl 20) } }
+                doc
+            }.onFailure { android.util.Log.w("Export", "chosen folder failed, saving to Movies/Graden", it) }.getOrNull()
+            if (r != null) return r
+        }
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, "${s.fileName}.${s.container.ext}")
             put(MediaStore.Video.Media.MIME_TYPE, s.container.mime)

@@ -28,7 +28,11 @@
 ### Editing
 - As many picture and sound lanes as you need, with smooth playback and pinch-zoom on long projects
 - Trim, split, move, crop, flip, rotate and place anything on the canvas
-- Speed changes that keep the pitch, and reverse
+- Speed changes that keep the pitch, speed curves, freeze frame and reverse
+- Keyframes for position, size, rotation and opacity, with motion curves
+- 17 blend modes and opacity for layers
+- Trim and Speed pages with a frame-accurate timeline
+- Flags on the ruler, and beats marked by hand
 - 46 transitions and animations
 - Automatic proxies, so 4K edits smoothly, with the original full-quality frame shown when you stop
 - Lock, hide or mute a whole lane in one tap
@@ -42,6 +46,7 @@
 - 28 camera and display curves and 20+ gamuts, from ARRI and Sony to Apple Log and DaVinci Wide Gamut
 - Lift, Gamma, Gain and Offset wheels, contrast, temperature, tint, hue and colour boost
 - Curves, LUTs, secondaries, a film look, noise reduction and deflicker
+- Copy and paste grades, and your own saved looks
 - Waveform, parade, vectorscope, histogram and CIE scopes
 - HDR projects with HDR10 and HLG export
 
@@ -57,16 +62,23 @@
 ### Captions and text
 - Auto captions made on your phone, in 99 languages, and nothing is uploaded
 - Optional speaker and music detection
+- Subtitle files: import `.srt`, `.vtt` and `.ass`, save `.srt`
+- Your own fonts (`.ttf`, `.otf`)
 - 28 fonts including Hindi and Bengali, 14 in and out animations, and ready-made text styles
 
 ### Sound
 - Per-clip volume, fades, pan, 3-band EQ, pitch and peak normalising
+- Noise reduction, voice isolation, remove silence, compressor, limiter, de-ess, auto-duck, reverb and echo
 - Loudness normalising on export, for YouTube, Spotify, TV and more
 
 ### RAW and export
 - MotionCam RAW (`.mcraw`) developed live from the sensor data
 - H.264 and H.265 on your phone's hardware encoders, up to 8K, 10-bit where supported
 - Rendered from your original files at full quality, in the background
+- Presets for TikTok, Instagram and YouTube Shorts, and your choice of export folder
+
+### Every screen
+- Layouts for phones, tablets and foldables, upright or sideways
 
 ---
 
@@ -76,9 +88,10 @@
 |---|---|
 | **Smooth slow motion** | Slow down any clip without stutter, using optical flow and AI that run on your phone |
 | **Shadows, Highlights and Mid/Detail** | The last colour controls matched to Resolve |
-| **Exporting captions as files** | SRT and VTT subtitles, with burned-in captions optional |
+| **Video effects** | A new set of effects, rebuilt from scratch |
+| **Chroma key** | For green screen |
+| **Automatic beats** | Find the beats in a song on their own, to go with marking them by hand |
 | **Caption style presets** | One-tap looks that combine font, animation and colour |
-| **Landscape and tablets** | A proper wide layout |
 | **RAW export** | Export straight from the sensor data, with stabilisation for RAW clips |
 
 ---
@@ -86,37 +99,31 @@
 ## 🧭 Planned
 
 ### Sound and music
-- **Beat sync**: find the beats in a song and snap cuts to them
-- **Audio noise reduction**: clean up wind, hum and background noise
-- **Voice isolation**: pull a voice clear of a noisy room
 - **Audio keyframes**: draw volume changes over time
-- **Automatic ducking**: music dips by itself when someone speaks
-- **Compressor and limiter**, for an even, punchy voice
 - **Voice-over recording** right on the timeline
 - **Audio-only tools**: detach sound from video, and edit the waveform
 - **Sound effects and music library**
 
 ### Motion
 - **Motion tracking**: follow a person or object, and pin text, stickers or blur to it
-- **Keyframes for everything**: position, scale, rotation, opacity, grade
-- **Speed ramps** with drawn curves
+- **More keyframes**: colour, crop and effects
 - **Masks and tracked power windows**, to grade or blur one part of the picture
 
 ### Compositing
-- **Blend modes** and opacity for layers
-- **Chroma key**, for green screen
 - **AI background removal**, no green screen needed
 - **Automatic face and licence-plate blur**
 
 ### AI helpers
 - **Auto reframe**: turn 16:9 into 9:16 and keep the subject in shot
-- **Silence and filler-word removal**, editing by the transcript
+- **Filler-word removal**, editing by the transcript
 - **Shot matching**: make two clips look alike in one tap
 - **AI upscaling and sharpening**
 
 ### Everyday editing
 - More transitions, and templates you can reuse
-- Markers, and groups of clips that move together
+- Groups of clips that move together
+- A text button on the toolbar, a preview before adding media, and marks on media already used
+- Graden in more languages
 - Faster, better noise reduction for video
 - Stickers and shapes
 

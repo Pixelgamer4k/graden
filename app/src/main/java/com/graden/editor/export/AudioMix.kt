@@ -24,6 +24,7 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.log10
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.tanh
@@ -98,7 +99,7 @@ private fun segments(p: ExportProject): List<Segment> {
                     xf = after.transition.durationUs
                 }
             }
-            val end = start + ((srcOut - srcIn) / c.speed).toLong()
+            val end = if (c.ramp.isEmpty()) start + ((srcOut - srcIn) / c.speed).toLong() else start + (c.localOfSrc(srcOut) - c.localOfSrc(srcIn))
             out += Segment(path, a, c, srcIn, srcOut, start, end, fadeInFrom, fadeOutFrom, xf, p.normGain[c.id] ?: 1f, p.duck[c.id], p.duckRate)
         }
     }
@@ -119,6 +120,10 @@ private class SegmentReader(context: Context, val seg: Segment, private val rate
     private var inRate = 48_000
     private var inCh = 2
     private var floatPcm = false
+    /** How much earlier the sound is than the decoder's times say (see AudioCodecs). */
+    private var shiftUs = 0L
+    /** Source frames given on so far, counted from the in point: what the next ones are lined up with. */
+    private var given = 0L
     private var sonic = SonicAudioProcessor()
     private var sonicOn = false
     /** Stereo frames ready to be mixed. */
@@ -137,10 +142,12 @@ private class SegmentReader(context: Context, val seg: Segment, private val rate
         val f = ex.getTrackFormat(tr)
         inRate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE)
         inCh = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-        dec = MediaCodec.createDecoderByType(f.getString(MediaFormat.KEY_MIME)!!)
+        val mime = f.getString(MediaFormat.KEY_MIME)!!
+        shiftUs = com.graden.editor.AudioCodecs.prepare(f)
+        dec = com.graden.editor.AudioCodecs.decoder(mime)
         dec.configure(f, null, null, 0)
         dec.start()
-        ex.seekTo(seg.srcIn, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+        com.graden.editor.AudioCodecs.seek(ex, mime, seg.srcIn + shiftUs)
         setUpSonic()
     }
 
@@ -152,7 +159,8 @@ private class SegmentReader(context: Context, val seg: Segment, private val rate
      */
     private fun setUpSonic() {
         val pitch = 2.0.pow(seg.clip.snd.pitch / 12.0).toFloat()
-        sonicOn = seg.clip.speed != 1f || pitch != 1f || inRate != rate
+        // A speed ramp is followed by its own resampler (see rampFeed), which also converts the rate.
+        sonicOn = seg.clip.ramp.isEmpty() && (seg.clip.speed != 1f || pitch != 1f || inRate != rate)
         runCatching { sonic.reset() }
         sonic = SonicAudioProcessor()
         if (sonicOn) {
@@ -161,6 +169,8 @@ private class SegmentReader(context: Context, val seg: Segment, private val rate
             sonic.setOutputSampleRateHz(rate)
             sonic.configure(AudioProcessor.AudioFormat(inRate, 2, C.ENCODING_PCM_16BIT))
             sonic.flush()
+            // A change too small for it to make (a speed of 1.00003, say) leaves it switched off; fed then, it crashes.
+            sonicOn = sonic.isActive
         }
     }
 
@@ -179,7 +189,7 @@ private class SegmentReader(context: Context, val seg: Segment, private val rate
             val i = dec.dequeueInputBuffer(2_000)
             if (i >= 0) {
                 val n = ex.readSampleData(dec.getInputBuffer(i)!!, 0)
-                if (n < 0 || ex.sampleTime > seg.srcOut + 100_000) {
+                if (n < 0 || ex.sampleTime > seg.srcOut + shiftUs + 100_000) {
                     dec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                     inDone = true
                 } else {
@@ -212,11 +222,17 @@ private class SegmentReader(context: Context, val seg: Segment, private val rate
         val frameUs = 1_000_000.0 / inRate
         var first = 0
         var last = frames
-        if (info.presentationTimeUs < seg.srcIn) first = ((seg.srcIn - info.presentationTimeUs) / frameUs).toInt().coerceIn(0, frames)
-        val endAt = info.presentationTimeUs + (frames * frameUs).toLong()
-        if (endAt > seg.srcOut) last = ((seg.srcOut - info.presentationTimeUs) / frameUs).toInt().coerceIn(first, frames)
-        if (info.presentationTimeUs >= seg.srcOut) last = first
-        val stereo = ShortArray((last - first) * 2)
+        val at = info.presentationTimeUs - shiftUs
+        if (at < seg.srcIn) first = ((seg.srcIn - at) / frameUs).roundToInt().coerceIn(0, frames)
+        val endAt = at + (frames * frameUs).toLong()
+        if (endAt > seg.srcOut) last = ((seg.srcOut - at) / frameUs).roundToInt().coerceIn(first, frames)
+        if (at >= seg.srcOut) last = first
+        // Where this stretch really begins; before it, anything the decoder did not give (its first frames, a hole in the
+        // file) is silence, so what follows stays in its place.
+        val begins = ((at - seg.srcIn) / frameUs + first).roundToInt()
+        val hole = (begins - given).toInt().let { if (last > first && it > (if (given == 0L) 0 else inRate / 200)) it.coerceAtMost(inRate * 600) else 0 }
+        given += hole + (last - first)
+        val stereo = ShortArray((hole + last - first) * 2)
         for (f in first until last) {
             var l: Float
             var r: Float
@@ -227,8 +243,8 @@ private class SegmentReader(context: Context, val seg: Segment, private val rate
                 l = buf.getShort(info.offset + (f * inCh) * 2) / 32768f
                 r = if (inCh > 1) buf.getShort(info.offset + (f * inCh + 1) * 2) / 32768f else l
             }
-            stereo[(f - first) * 2] = (l.coerceIn(-1f, 0.99997f) * 32768f).toInt().toShort()
-            stereo[(f - first) * 2 + 1] = (r.coerceIn(-1f, 0.99997f) * 32768f).toInt().toShort()
+            stereo[(hole + f - first) * 2] = (l.coerceIn(-1f, 0.99997f) * 32768f).toInt().toShort()
+            stereo[(hole + f - first) * 2 + 1] = (r.coerceIn(-1f, 0.99997f) * 32768f).toInt().toShort()
         }
         dec.releaseOutputBuffer(o, false)
         if (sonicOn) {
@@ -238,16 +254,62 @@ private class SegmentReader(context: Context, val seg: Segment, private val rate
                 sonic.queueInput(bb)
                 drainSonic()
             }
-            if (eos || info.presentationTimeUs >= seg.srcOut) {
+            if (eos || at >= seg.srcOut) {
                 sonic.queueEndOfStream()
                 outDone = true
                 drainSonic()
             }
+        } else if (seg.clip.ramp.isNotEmpty()) {
+            val end = eos || at >= seg.srcOut
+            rampFeed(FloatArray(stereo.size) { stereo[it] / 32768f }, end)
+            if (end) outDone = true
         } else {
             push(FloatArray(stereo.size) { stereo[it] / 32768f })
-            if (eos || info.presentationTimeUs >= seg.srcOut) outDone = true
+            if (eos || at >= seg.srcOut) outDone = true
         }
         if (eos) outDone = true
+    }
+
+    // A speed ramp: the decoded sound (from the segment's in point) is read at the speed the ramp has at each moment,
+    // like tape, so it speeds up and slows down with the picture.
+    private var rIn = FloatArray(0)
+    private var rLen = 0
+    private var rBase = 0L
+    private var rOut = 0L
+    private val rLocal0 = seg.startUs - seg.clip.startUs
+    private val rLocalEnd = seg.endUs - seg.clip.startUs
+
+    private fun rampFeed(f: FloatArray, last: Boolean) {
+        val add = f.size / 2
+        if ((rLen + add) * 2 > rIn.size) rIn = rIn.copyOf(maxOf(rIn.size * 2, (rLen + add) * 2 + 8192))
+        System.arraycopy(f, 0, rIn, rLen * 2, f.size)
+        rLen += add
+        var out = FloatArray(maxOf(4096, add * 4) * 2)
+        var n = 0
+        var keepFrom = rLen
+        while (true) {
+            if (n * 2 + 2 > out.size) out = out.copyOf(out.size * 2)
+            val local = rLocal0 + (rOut * 1_000_000L / rate)
+            if (local >= rLocalEnd) break
+            val pos = (seg.clip.srcAt(local) - seg.srcIn).toDouble() * inRate / 1e6 - rBase
+            val i = kotlin.math.floor(pos).toInt()
+            if (i + 1 >= rLen && !last) { keepFrom = (i - 1).coerceIn(0, rLen); break }
+            val a = i.coerceIn(0, maxOf(rLen - 1, 0)); val b = (i + 1).coerceIn(0, maxOf(rLen - 1, 0))
+            val t = (pos - i).toFloat().coerceIn(0f, 1f)
+            if (rLen > 0 && i >= 0 && i < rLen) {
+                out[n * 2] = rIn[a * 2] + (rIn[b * 2] - rIn[a * 2]) * t
+                out[n * 2 + 1] = rIn[a * 2 + 1] + (rIn[b * 2 + 1] - rIn[a * 2 + 1]) * t
+            }
+            n++; rOut++
+            keepFrom = (i - 1).coerceIn(0, rLen)
+        }
+        // What has been read past is let go.
+        if (keepFrom > 0) {
+            System.arraycopy(rIn, keepFrom * 2, rIn, 0, (rLen - keepFrom) * 2)
+            rLen -= keepFrom
+            rBase += keepFrom
+        }
+        if (n > 0) push(out.copyOf(n * 2))
     }
 
     private fun drainSonic() {
@@ -409,7 +471,8 @@ fun mixAudio(
         meter.integrated()?.let { gainDb = (loudnessTarget - it).coerceIn(-30.0, 30.0) }
     }
 
-    val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+    val leadIn = com.graden.editor.AudioCodecs.leadIn(rate, 2)
+    val enc = com.graden.editor.AudioCodecs.aacEncoder()
     val f = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, rate, 2).apply {
         setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
         setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
@@ -427,9 +490,12 @@ fun mixAudio(
                 if (o < 0) return
                 val b = enc.getOutputBuffer(o)!!
                 if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
-                    val bytes = ByteArray(info.size)
-                    b.position(info.offset); b.get(bytes)
-                    w.writeLong(info.presentationTimeUs); w.writeInt(info.flags); w.writeInt(info.size); w.write(bytes)
+                    val at = leadIn.next()
+                    if (at != null && at < p.totalUs) {
+                        val bytes = ByteArray(info.size)
+                        b.position(info.offset); b.get(bytes)
+                        w.writeLong(at); w.writeInt(info.flags); w.writeInt(info.size); w.write(bytes)
+                    }
                 }
                 val end = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                 enc.releaseOutputBuffer(o, false)
@@ -437,14 +503,8 @@ fun mixAudio(
             }
         }
         val pcm = ShortArray(4800 * 2)
-        run(gainDb, if (loudnessTarget != null) 0.7f else 1f, if (loudnessTarget != null) 0.3f else 0f) { m, n, t0 ->
-            for (i in 0 until n * 2) {
-                // A gentle limiter above −0.9 dBFS instead of hard clipping.
-                var v = m[i]
-                val av = kotlin.math.abs(v)
-                if (av > 0.9f) v = kotlin.math.sign(v) * (0.9f + 0.1f * tanh((av - 0.9f) / 0.1f))
-                pcm[i] = (v.coerceIn(-1f, 0.99997f) * 32767f).toInt().toShort()
-            }
+        /** Gives the encoder the first [n] frames of [pcm]. */
+        fun encode(n: Int, t0: Long) {
             var off = 0
             while (off < n) {
                 val i = enc.dequeueInputBuffer(10_000)
@@ -458,9 +518,21 @@ fun mixAudio(
                 drain(0)
             }
         }
+        val padUs = leadIn.pad * 1_000_000L / rate
+        encode(leadIn.pad, 0L)
+        run(gainDb, if (loudnessTarget != null) 0.7f else 1f, if (loudnessTarget != null) 0.3f else 0f) { m, n, t0 ->
+            for (i in 0 until n * 2) {
+                // A gentle limiter above −0.9 dBFS instead of hard clipping.
+                var v = m[i]
+                val av = kotlin.math.abs(v)
+                if (av > 0.9f) v = kotlin.math.sign(v) * (0.9f + 0.1f * tanh((av - 0.9f) / 0.1f))
+                pcm[i] = (v.coerceIn(-1f, 0.99997f) * 32767f).toInt().toShort()
+            }
+            encode(n, padUs + t0)
+        }
         while (true) {
             val i = enc.dequeueInputBuffer(10_000)
-            if (i >= 0) { enc.queueInputBuffer(i, 0, 0, p.totalUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM); break }
+            if (i >= 0) { enc.queueInputBuffer(i, 0, 0, padUs + p.totalUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM); break }
             drain(0)
         }
         drain(10_000)

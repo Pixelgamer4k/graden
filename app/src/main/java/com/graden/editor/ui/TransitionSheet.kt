@@ -14,6 +14,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -73,46 +74,31 @@ import com.graden.editor.Transition
 import com.graden.editor.Transitions
 import kotlin.math.hypot
 
-private val SheetShape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)
 
 /**
- * The transition picker, sliding up from the bottom while the preview stays in view. Picking a
- * tile applies it and plays the cut once; the slider sets how long it lasts. The same sheet picks
- * a clip's opening or closing animation.
+ * The transition picker, in the editor's dock: the picture and the timeline stay in view. Picking a tile applies it and
+ * plays the cut once; the slider sets how long it lasts. The same panel picks a clip's opening or closing animation.
  */
 @Composable
-fun TransitionSheet(vm: EditorViewModel, modifier: Modifier = Modifier) {
+internal fun ColumnScope.FxDock(vm: EditorViewModel) {
     com.graden.editor.RecomposeProbe.hit("TransitionSheet")
     val target = vm.fxTarget
-    AnimatedVisibility(
-        target != null, modifier,
-        enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut(),
-    ) {
-        // Keep showing the last target while the sheet slides away.
-        var last by remember { mutableStateOf(target) }
-        if (target != null) last = target
-        val t = last ?: return@AnimatedVisibility
-        val current = vm.fxOf(t)
-        var group by remember { mutableStateOf("All") }
-        Column(
-            Modifier.fillMaxWidth().clip(SheetShape).background(Color(0xFF16171D)).border(1.dp, Palette.Line, SheetShape)
-                .pointerInput(Unit) { detectTapGestures { } }.navigationBarsPadding()
-        ) {
-            Row(Modifier.fillMaxWidth().padding(start = 18.dp, end = 8.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    when (t.slot) {
-                        FxSlot.TRANSITION -> "Transition"
-                        FxSlot.IN -> "Opening animation"
-                        FxSlot.OUT -> "Closing animation"
-                    },
-                    color = Palette.Text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f),
-                )
-                if (t.slot == FxSlot.TRANSITION && current != null) Text(
-                    "Apply to all cuts", color = Palette.Accent, fontSize = 12.sp,
-                    modifier = Modifier.clip(RoundedCornerShape(14.dp)).clickable { vm.applyFxToAllCuts() }.padding(horizontal = 10.dp, vertical = 8.dp),
-                )
-                Box(Modifier.size(42.dp).clip(CircleShape).clickable { vm.closeFx() }, contentAlignment = Alignment.Center) {
-                    Icon(Lucide.Check, "Done", tint = Palette.Text, modifier = Modifier.size(22.dp))
+    // Keep showing the last target while the panel slides away.
+    var last by remember { mutableStateOf(target) }
+    if (target != null) last = target
+    val t = last ?: return
+            val current = vm.fxOf(t)
+            var group by remember { mutableStateOf("All") }
+            val label = current?.let { c -> Transitions.all.firstOrNull { it.id == c.type }?.name } ?: "None"
+            DockHeader(if (t.slot == FxSlot.TRANSITION) "Transition" else "Animation", label, onCancel = null, onDone = { vm.closeFx() }) {
+                if (t.slot == FxSlot.TRANSITION) {
+                    if (current != null) Text(
+                        "Apply to all", color = Palette.Accent, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1,
+                        modifier = Modifier.clip(CircleShape).background(Kit.RaisedFill).border(1.dp, Kit.Rim, CircleShape)
+                            .clickable { vm.applyFxToAllCuts() }.padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                } else Box(Modifier.width(128.dp)) {
+                    KSegmented(listOf("In", "Out"), if (t.slot == FxSlot.IN) 0 else 1) { vm.switchFxSlot(if (it == 0) FxSlot.IN else FxSlot.OUT) }
                 }
             }
             Row(
@@ -127,7 +113,7 @@ fun TransitionSheet(vm: EditorViewModel, modifier: Modifier = Modifier) {
             }
             val shown = if (group == "All") Transitions.all else Transitions.all.filter { it.group == group }
             LazyVerticalGrid(
-                GridCells.Fixed(4), Modifier.fillMaxWidth().height(196.dp),
+                GridCells.Adaptive(68.dp), Modifier.fillMaxWidth().weight(1f),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -177,8 +163,6 @@ fun TransitionSheet(vm: EditorViewModel, modifier: Modifier = Modifier) {
                     fontFamily = FontFamily.Monospace, textAlign = TextAlign.End, modifier = Modifier.width(36.dp),
                 )
             }
-        }
-    }
 }
 
 @Composable

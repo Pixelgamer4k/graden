@@ -108,7 +108,10 @@ private enum class SoundTab(val label: String) { MIX("Mix"), EQ("Equaliser"), PI
 /** The top bar while the Sound page is open: cancel, which clip, hear it, done. */
 @Composable
 fun SoundTopBar(vm: EditorViewModel) {
-    val id = vm.soundClipId ?: return
+    // Still showing it while the page slides away.
+    var last by remember { mutableStateOf(vm.soundClipId) }
+    vm.soundClipId?.let { last = it }
+    val id = last ?: return
     val l = vm.locate(id) ?: return
     val a = vm.assets[l.clip.assetId] ?: return
     Header(vm, l.clip, a, l.trackId)
@@ -121,18 +124,20 @@ fun SoundTopBar(vm: EditorViewModel) {
  */
 @Composable
 fun SoundBody(vm: EditorViewModel, soon: (String) -> Unit, modifier: Modifier, strip: Boolean = true) {
-    val id = vm.soundClipId ?: return
+    var last by remember { mutableStateOf(vm.soundClipId) }
+    vm.soundClipId?.let { last = it }
+    val id = last ?: return
     val l = vm.locate(id) ?: return
     val c = l.clip
     val a = vm.assets[c.assetId] ?: return
     val sn = c.snd
     // Kept in the editor, so turning the phone (a different layout of this page) never loses the tab.
     val tab = runCatching { SoundTab.valueOf(vm.soundTab) }.getOrDefault(SoundTab.MIX)
-    BackHandler { vm.closeSound(keep = true) }
+    BackHandler(vm.soundClipId != null) { vm.closeSound(keep = true) }
     // A clip picked on the editor's timeline while the page is open becomes the one being worked on.
     androidx.compose.runtime.LaunchedEffect(vm.selectedClipId) {
         val sel = vm.selectedClipId ?: return@LaunchedEffect
-        if (sel != vm.soundClipId && vm.soundLanes.any { (_, cs) -> cs.any { it.id == sel } }) vm.switchSound(sel)
+        if (vm.soundClipId != null && sel != vm.soundClipId && vm.soundLanes.any { (_, cs) -> cs.any { it.id == sel } }) vm.switchSound(sel)
     }
     androidx.compose.foundation.layout.BoxWithConstraints(modifier.background(Sheet)) {
     // A big panel (a tablet): a tall waveform, then everything at once in two columns, no tabs.
@@ -221,7 +226,8 @@ fun SoundBody(vm: EditorViewModel, soon: (String) -> Unit, modifier: Modifier, s
                     }
                 }
             },
-            transport = { ColorTransport(vm) },
+            // The page is one step of its own (✕ puts it all back), so no undo inside it.
+            transport = { ColorTransport(vm, undo = false) },
         )
     } else Column(Modifier.fillMaxSize()) {
         // A short window (a phone on its side): the same controls; the waveform is in the picture's place, and what is
@@ -246,10 +252,10 @@ fun SoundBody(vm: EditorViewModel, soon: (String) -> Unit, modifier: Modifier, s
 
 @Composable
 private fun Header(vm: EditorViewModel, c: Clip, a: MediaAsset, trackId: Int) {
-    Row(Modifier.fillMaxWidth().height(52.dp).background(Sheet).padding(start = 4.dp, end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(Lucide.X, "Cancel", tint = Palette.TextDim, modifier = Modifier.size(42.dp).clip(CircleShape).clickable { vm.closeSound(keep = false) }.padding(11.dp))
+    Row(Modifier.fillMaxWidth().height(52.dp).background(Sheet).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        BarKey(Lucide.X, "Cancel") { vm.closeSound(keep = false) }
         Column(Modifier.weight(1f).padding(start = 2.dp)) {
-            Text("Sound", color = Palette.Text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.2).sp)
+            Text("Sound", color = Palette.Text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.2).sp, maxLines = 1, softWrap = false)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(vm.labelOf(trackId), color = Wave, fontSize = 10.sp, fontWeight = FontWeight.Bold,
                     modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(Wave.copy(alpha = 0.14f)).padding(horizontal = 5.dp, vertical = 1.dp))
@@ -257,21 +263,16 @@ private fun Header(vm: EditorViewModel, c: Clip, a: MediaAsset, trackId: Int) {
             }
         }
         // "Hear clip": the clip alone, start to end. The transport below plays the timeline, as the switch says.
+        val hearing = vm.isPlaying && vm.hearingClip
         Row(
-            Modifier.clip(RoundedCornerShape(20.dp)).background(Raised).clickable { if (vm.isPlaying) vm.pause() else vm.previewSound() }
-                .padding(start = 10.dp, end = 13.dp, top = 8.dp, bottom = 8.dp),
+            Modifier.height(36.dp).raised(RoundedCornerShape(12.dp)).clickable { if (vm.isPlaying) vm.pause() else vm.previewSound() }.padding(start = 10.dp, end = 13.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(if (vm.isPlaying && vm.hearingClip) Lucide.Pause else Lucide.Play, null, tint = Wave, modifier = Modifier.size(15.dp))
+            Icon(if (hearing) Lucide.Pause else Lucide.Play, null, tint = Wave, modifier = Modifier.size(15.dp))
             Spacer(Modifier.width(6.dp))
-            Text(if (vm.isPlaying && vm.hearingClip) "Stop" else "Hear clip", color = Palette.Text, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            Text(if (hearing) "Stop" else "Hear clip", color = Palette.Text, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
         }
-        Spacer(Modifier.width(8.dp))
-        Text(
-            "Done", color = Color(0xFF15161C), fontSize = 13.sp, fontWeight = FontWeight.Bold,
-            modifier = Modifier.clip(RoundedCornerShape(20.dp)).background(Palette.Accent).clickable { vm.closeSound(keep = true) }
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-        )
+        DoneKey { vm.closeSound(keep = true) }
     }
 }
 
@@ -340,18 +341,9 @@ private fun Modifier.heightInLanes(n: Int): Modifier = this.height((min(n, 4) * 
 
 /** A clip's waveform, small, between [x0] and [x1]. */
 private fun DrawScope.miniWave(vm: EditorViewModel, c: Clip, a: MediaAsset, x0: Float, x1: Float, h: Float, color: Color) {
-    val peaks = vm.waves.get(a) ?: return
-    val step = 2.5f
-    var x = x0 + 2f
-    val dur = c.durationUs.toFloat()
-    while (x < x1 - 2f) {
-        val t = (x - x0) / (x1 - x0) * dur
-        val i = ((c.inUs + t * c.speed) * WaveformCache.PEAKS_PER_SEC / 1e6).toInt().coerceIn(0, peaks.size - 1)
-        val v = (peaks[i].toInt() and 0xFF) / 255f * (if (c.snd.muted) 0f else c.snd.volume)
-        val half = max(0.5f, min(1f, v) * (h / 2 - 3f))
-        drawLine(color, Offset(x, h / 2 - half), Offset(x, h / 2 + half), 1.4f)
-        x += step
-    }
+    val peaks = vm.waves.wave(a) ?: return
+    val vol = if (c.snd.muted) 0f else c.snd.volume
+    drawWaveGraph(peaks, c.inUs.toDouble(), x0, x0 + 1f, x1 - 1f, h - 2f, h - 5f, c.durationUs.toDouble() / (x1 - x0) * c.speed, color, WaveLevel { _, v -> heardHeight(v * vol) }, line = 1f)
 }
 
 private enum class WaveGrab { NONE, FADE_IN, FADE_OUT, LEVEL }
@@ -396,7 +388,7 @@ internal fun HeroWave(vm: EditorViewModel, c: Clip, a: MediaAsset, sn: Snd, heig
                             WaveGrab.FADE_IN -> vm.setSnd { it.copy(fadeInUs = (it.fadeInUs + d.x / w * dur).toLong().coerceIn(0L, maxFade.toLong())) }
                             WaveGrab.FADE_OUT -> vm.setSnd { it.copy(fadeOutUs = (it.fadeOutUs - d.x / w * dur).toLong().coerceIn(0L, maxFade.toLong())) }
                             WaveGrab.LEVEL -> vm.setSnd {
-                                val db = (dbOf(it.volume) - d.y / (size.height / 2f) * SPAN_DB).coerceIn(TOP_DB - SPAN_DB, TOP_DB)
+                                val db = (dbOf(it.volume) - d.y / size.height * SPAN_DB).coerceIn(TOP_DB - SPAN_DB, TOP_DB)
                                 it.copy(volume = snap(gainOf(db), 1f, 0.03f).coerceIn(0f, 2f))
                             }
                             WaveGrab.NONE -> Unit
@@ -406,28 +398,24 @@ internal fun HeroWave(vm: EditorViewModel, c: Clip, a: MediaAsset, sn: Snd, heig
                 .pointerInput(Unit) { detectTapGestures(onDoubleTap = { vm.setSnd { it.copy(volume = 1f) } }) }
         ) {
             vm.waves.version
-            val peaks = vm.waves.get(a)
-            val w = size.width; val h = size.height; val mid = h / 2
-            // Centre line and the -6 dB guides.
-            drawLine(Hair, Offset(0f, mid), Offset(w, mid), 1f)
+            val peaks = vm.waves.wave(a)
+            val w = size.width; val h = size.height
+            // The dB lines of the scale at the right, and the floor the sound stands on.
+            for (db in SCALE_DB) drawLine(Hair.copy(alpha = if (db == 0f) 1f else 0.55f), Offset(0f, levelY(gainOf(db), h)), Offset(w, levelY(gainOf(db), h)), 1f)
+            drawLine(Hair, Offset(0f, h), Offset(w, h), 1f)
             val norm = if (sn.normalize) vm.normalizeGain(c) else 1f
-            val step = 3.dp.toPx()
-            var x = 0f
-            while (x < w && peaks != null) {
-                val t = x / w * dur
-                var env = 1f
-                if (sn.fadeInUs > 0) env *= (t / sn.fadeInUs).coerceIn(0f, 1f)
-                if (sn.fadeOutUs > 0) env *= ((dur - t) / sn.fadeOutUs).coerceIn(0f, 1f)
-                val i = ((c.inUs + t * c.speed) * WaveformCache.PEAKS_PER_SEC / 1e6).toInt().coerceIn(0, peaks.size - 1)
-                val v = (peaks[i].toInt() and 0xFF) / 255f * (if (sn.muted) 0f else sn.volume * env * norm)
-                val half = max(0.8f, min(1f, v) * (mid - 2f))
-                val hot = v > 1f
-                drawRoundRect(
-                    if (hot) Hot else Wave.copy(alpha = 0.55f + 0.45f * min(1f, v)), Offset(x, mid - half), Size(step * 0.62f, half * 2),
-                    CornerRadius(step * 0.31f),
-                )
-                x += step
+            fun heard(us: Double, v: Float): Float {
+                val t = ((us - c.inUs) / c.speed).toFloat()
+                var e = if (sn.muted) 0f else sn.volume * norm
+                if (sn.fadeInUs > 0) e *= (t / sn.fadeInUs).coerceIn(0f, 1f)
+                if (sn.fadeOutUs > 0) e *= ((dur - t) / sn.fadeOutUs).coerceIn(0f, 1f)
+                return v * e
             }
+            // Its height is in dB, so it reads straight off the scale; past 0 dB it would clip, and is red.
+            if (peaks != null) drawWaveGraph(
+                peaks, c.inUs.toDouble(), 0f, 0f, w, h, h, (dur / w * c.speed).toDouble(),
+                WaveInk { us, v -> if (heard(us, v) > 1.0005f) Hot else Wave }, WaveLevel { us, v -> 1f - levelY(heard(us, v), h) / h },
+            )
             if (peaks == null) drawRect(Color.White.copy(alpha = 0.04f), Offset.Zero, Size(w, h))
             // Fades: the ramp drawn over the sound, and a round handle at each top corner.
             val fi = sn.fadeInUs / dur * w
@@ -441,7 +429,7 @@ internal fun HeroWave(vm: EditorViewModel, c: Clip, a: MediaAsset, sn: Snd, heig
                 drawCircle(Color.White, (if (on) 7 else 5).dp.toPx(), Offset(hx, 0f))
             }
             // The level line: where 100% would put the loudest peak, dashed in the app's orange.
-            val ly = levelY(sn.volume, mid)
+            val ly = levelY(sn.volume, h)
             drawLine(Palette.Accent.copy(alpha = if (grab == WaveGrab.LEVEL) 1f else 0.8f), Offset(0f, ly), Offset(w, ly), (if (grab == WaveGrab.LEVEL) 2.5f else 1.6f).dp.toPx(),
                 pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 7f)))
             val tag = text.measure(db(sn.volume), TextStyle(color = Color(0xFF15161C), fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace))
@@ -451,9 +439,10 @@ internal fun HeroWave(vm: EditorViewModel, c: Clip, a: MediaAsset, sn: Snd, heig
         }
         // dB scale down the right edge.
         Canvas(Modifier.align(Alignment.CenterEnd).width(30.dp).fillMaxHeight().padding(top = 16.dp, bottom = 18.dp)) {
-            val h = size.height; val mid = h / 2
-            for ((lab, v) in listOf("+6" to 2f, "0" to 1f, "-12" to 0.251f)) {
-                val y = levelY(v, mid)
+            val h = size.height
+            for (d in SCALE_DB) {
+                val lab = if (d > 0f) "+6" else "%.0f".format(d)
+                val y = levelY(gainOf(d), h)
                 val m = text.measure(lab, TextStyle(color = Palette.TextDim.copy(alpha = 0.8f), fontSize = 9.sp, fontFamily = FontFamily.Monospace))
                 drawLine(Hair, Offset(0f, y), Offset(5.dp.toPx(), y), 1f)
                 drawText(m, topLeft = Offset(7.dp.toPx(), y - m.size.height / 2))
@@ -636,7 +625,7 @@ private fun Twins(vm: EditorViewModel, c: Clip) {
         Text("This sound also plays on ${twins.joinToString { vm.labelOf(it.trackId) }}, so changes here are hard to hear.",
             color = Palette.Text, fontSize = 12.sp, modifier = Modifier.weight(1f))
         Text("Mute it", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(start = 10.dp).clip(RoundedCornerShape(14.dp)).background(Palette.Accent).clickable { vm.muteSameSoundElsewhere() }
+            modifier = Modifier.padding(start = 10.dp).raised(RoundedCornerShape(14.dp), on = true).clickable { vm.muteSameSoundElsewhere() }
                 .padding(horizontal = 12.dp, vertical = 6.dp))
     }
 }
@@ -914,9 +903,11 @@ private fun snap(v: Float, to: Float, within: Float) = if (abs(v - to) < within)
 
 /** The level line and scale run in decibels, +6 at the top to -24 at the centre line (below that is silence). */
 private const val TOP_DB = 6f
-private const val SPAN_DB = 30f
+private const val SPAN_DB = 54f
+private val SCALE_DB = listOf(6f, 0f, -12f, -24f, -36f)
 private fun dbOf(v: Float) = if (v <= 0.0001f) -SPAN_DB + TOP_DB else 20f * log10(v)
-private fun levelY(v: Float, mid: Float) = mid * ((TOP_DB - dbOf(v).coerceIn(TOP_DB - SPAN_DB, TOP_DB)) / SPAN_DB)
+/** Where level [v] stands on the scale, [h] tall: [TOP_DB] at the top, silence at the floor. */
+private fun levelY(v: Float, h: Float) = h * ((TOP_DB - dbOf(v).coerceIn(TOP_DB - SPAN_DB, TOP_DB)) / SPAN_DB)
 private fun gainOf(db: Float) = if (db <= TOP_DB - SPAN_DB + 0.5f) 0f else 10f.pow(db / 20f)
 
 private fun db(v: Float) = if (v <= 0.0001f) "−∞ dB" else "%+.1f dB".format(20 * log10(v))
@@ -1288,27 +1279,25 @@ private fun SilenceTool(vm: EditorViewModel, c: Clip) {
     // Found once per change of what it depends on, not at every redraw.
     val found = remember(c, th, minMs, pad, version) { vm.silences(c.id, th, minMs, pad) }
     val saves = found.sumOf { it.last - it.first } / c.speed / 1e6
-    val peaks = vm.assets[c.assetId]?.let { vm.waves.get(it) }
+    val peaks = vm.assets[c.assetId]?.let { vm.waves.wave(it) }
     Canvas(Modifier.fillMaxWidth().height(64.dp).clip(RoundedCornerShape(10.dp)).background(Color(0xFF14151A))) {
-        val w = size.width; val h = size.height; val mid = h / 2
+        val w = size.width; val h = size.height
         val dur = (c.outUs - c.inUs).toFloat().coerceAtLeast(1f)
+        val tallest = h - 5.dp.toPx()
+        // In dB (-60 to 0), so a quiet passage and the threshold can be told apart.
+        fun up(v: Float) = if (v <= 0.001f) 0f else (1f + 20f * log10(v) / 60f).coerceIn(0f, 1f)
         fun xOf(src: Long) = (src - c.inUs) / dur * w
         for (r in found) drawRect(Color(0xFFEF6A6A).copy(alpha = 0.22f), Offset(xOf(r.first), 0f), Size(xOf(r.last) - xOf(r.first), h))
         if (peaks != null) {
-            var x = 0f
-            val rate = WaveformCache.PEAKS_PER_SEC
-            while (x < w) {
-                val src = c.inUs + (x / w * dur).toLong()
-                val i = (src * rate / 1_000_000L).toInt().coerceIn(0, peaks.size - 1)
-                val v = (peaks[i].toInt() and 0xFF) / 255f
-                val cut = found.any { src in it }
-                drawLine(if (cut) Color(0xFFEF6A6A).copy(alpha = 0.6f) else CleanInk, Offset(x, mid - v * (mid - 3f)), Offset(x, mid + v * (mid - 3f)), 1.6f)
-                x += 2.5f
-            }
-            // The threshold, as a level either side of the middle.
-            val t = 10f.pow(th / 20f) * (mid - 3f)
-            drawLine(Color.White.copy(alpha = 0.45f), Offset(0f, mid - t), Offset(w, mid - t), 1f)
-            drawLine(Color.White.copy(alpha = 0.45f), Offset(0f, mid + t), Offset(w, mid + t), 1f)
+            var ri = 0
+            drawWaveGraph(peaks, c.inUs.toDouble(), 0f, 0f, w, h, tallest, (dur / w).toDouble(),
+                WaveInk { us, _ ->
+                    while (ri < found.size && us > found[ri].last) ri++
+                    if (ri < found.size && us >= found[ri].first) Color(0xFFEF6A6A) else CleanInk
+                }, WaveLevel { _, v -> up(v) })
+            // The threshold: anything staying under it for long enough is a pause.
+            val ty = h - up(10f.pow(th / 20f)) * tallest
+            drawLine(Color.White.copy(alpha = 0.55f), Offset(0f, ty), Offset(w, ty), 1.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 7f)))
         }
     }
     Setting("Quieter than", "%.0f dB".format(th), CleanInk) { Fader(th, -60f..-20f, default = -40f, color = CleanInk) { vm.silenceDb = it; done = null } }

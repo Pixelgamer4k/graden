@@ -132,6 +132,11 @@ class ScrubDecoder(private val onFrame: (String) -> Unit) {
         path = null
     }
 
+    /** Lets go of the decoder (an export needs it); the next frame asked for opens one again. */
+    fun idle() {
+        handler.post { releaseCodec() }
+    }
+
     fun release() {
         handler.post { releaseCodec() }
         thread.quitSafely()

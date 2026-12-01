@@ -2,6 +2,7 @@ package com.graden.editor
 
 import android.annotation.SuppressLint
 import android.content.Context
+import kotlin.math.abs
 import android.graphics.SurfaceTexture
 import android.opengl.EGL14
 import android.opengl.EGLConfig
@@ -31,6 +32,20 @@ import java.util.concurrent.atomic.AtomicLong
  */
 object GradeGl {
     private val views = ConcurrentHashMap<String, GradedVideoView>()
+
+    /**
+     * The first thing that went wrong drawing the preview (surface, shader, draw), with the GPU's name: shown small on
+     * the preview, so a screenshot from any phone says what failed there. Null while all is well.
+     */
+    private val problemState = androidx.compose.runtime.mutableStateOf<String?>(null)
+    val problem: String? get() = problemState.value
+    @Volatile var renderer = ""
+    private val mainH = android.os.Handler(android.os.Looper.getMainLooper())
+    internal fun report(where: String, what: String?) {
+        val msg = "$where: ${what?.take(160) ?: "?"}"
+        android.util.Log.e("GradePreview", "$msg ($renderer)")
+        mainH.post { if (problemState.value == null) problemState.value = "$msg · ${renderer.ifEmpty { "GPU ?" }}" }
+    }
 
     /** Which view feeds the scopes (null: none), and where the read-back pixels go: (rgba, width, height). */
     @Volatile var scopeTag: String? = null
@@ -179,6 +194,7 @@ private class GlCore(name: String) {
         // directly fails to build its pipeline and draws nothing (black preview). There, each frame is first copied
         // into a plain texture by a tiny shader and graded from that, as pictures are.
         viaCopy = GLES20.glGetString(GLES20.GL_RENDERER)?.contains("ANGLE", ignoreCase = true) == true
+        GradeGl.renderer = GLES20.glGetString(GLES20.GL_RENDERER) ?: ""
         quad = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
             .apply { put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)); position(0) }
     }
@@ -194,7 +210,9 @@ private class GlCore(name: String) {
             val s = EGL14.eglCreateWindowSurface(display, config, st, intArrayOf(GradeGl.EGL_GL_COLORSPACE_KHR, GradeGl.EGL_GL_COLORSPACE_BT2020_PQ_EXT, EGL14.EGL_NONE), 0)
             if (s != null && s != EGL14.EGL_NO_SURFACE) return s
         }
-        return EGL14.eglCreateWindowSurface(display, config, st, intArrayOf(EGL14.EGL_NONE), 0)
+        val s = EGL14.eglCreateWindowSurface(display, config, st, intArrayOf(EGL14.EGL_NONE), 0)
+        if (s == null || s == EGL14.EGL_NO_SURFACE) GradeGl.report("surface", "eglCreateWindowSurface 0x" + Integer.toHexString(EGL14.eglGetError()))
+        return s
     }
 
     /** Replaces [old] with a new surface on [st] (to switch between SDR and HDR). Runs on the thread. */
@@ -250,6 +268,7 @@ private class GlCore(name: String) {
 
     /** Video frames go through [frameCopy] first (see where it is set). */
     private var viaCopy = false
+    private var emptyReads = 0
     private var copyFbo = 0
     private var copyTex = 0
     private var copyW = 0
@@ -366,7 +385,10 @@ private class GlCore(name: String) {
 
     /** Draws the view: its last frame, graded, placed by its fit/fill rule; then the scope copy if it feeds the scopes. */
     fun draw(v: GradedVideoView, surface: EGLSurface, tex: Int, texM: FloatArray, w: Int, h: Int, hasFrame: Boolean) {
-        if (!EGL14.eglMakeCurrent(display, surface, surface, context)) return
+        if (!EGL14.eglMakeCurrent(display, surface, surface, context)) {
+            GradeGl.report("surface", "eglMakeCurrent 0x" + Integer.toHexString(EGL14.eglGetError()))
+            return
+        }
         graded()
         EGL14.eglSwapInterval(display, 0)
         GLES20.glViewport(0, 0, w, h)
@@ -462,8 +484,9 @@ private class GlCore(name: String) {
             GLES20.glViewport(0, 0, w, h)
             histNs = ns
         }
+        GLES20.glGetError().let { e -> if (e != GLES20.GL_NO_ERROR) GradeGl.report("draw", "GL error 0x" + Integer.toHexString(e) + if (viaCopy) " (copy)" else "") }
         val t0 = System.nanoTime()
-        EGL14.eglSwapBuffers(display, surface)
+        if (!EGL14.eglSwapBuffers(display, surface)) GradeGl.report("swap", "eglSwapBuffers 0x" + Integer.toHexString(EGL14.eglGetError()))
         val t1 = System.nanoTime()
         if ((t1 - t0) > 6_000_000L) android.util.Log.w("GradeProbe", "slow swap ${v.key} ${(t1 - t0) / 1_000_000}ms")
         if ((hasFrame || still != 0) && v.key == GradeGl.scopeTag) scopeCopy(v, tex, texM)
@@ -516,6 +539,21 @@ private class GlCore(name: String) {
         buf.position(0)
         GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        // The grade draws an opaque picture: one that comes back with nothing in it means the grade program drew
+        // nothing on this GPU (as on ANGLE). Then frames are copied first and graded from the copy, which works there.
+        if (still == 0 && !viaCopy) {
+            var any = false
+            var i = 3
+            val n = w * h * 4
+            while (i < n) { if (buf.get(i) != 0.toByte()) { any = true; break }; i += 4 * 7 }
+            emptyReads = if (any) 0 else emptyReads + 1
+            if (emptyReads >= 3) {
+                viaCopy = true
+                emptyReads = 0
+                GradeGl.report("grade", "drew nothing; now grading from a copy")
+                handler.post { v.redraw() }
+            }
+        }
         buf.position(0)
         sink(buf, w, h)
     }
@@ -545,6 +583,18 @@ internal object GradeCore {
  * around it so the layers underneath show through.
  */
 @SuppressLint("ViewConstructor")
+/** Pixels one preview view may draw into when zoomed in: more on phones with more memory. */
+private var detailBudgetPx = 0f
+internal fun detailBudget(ctx: Context): Float {
+    if (detailBudgetPx == 0f) {
+        val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+        val mi = android.app.ActivityManager.MemoryInfo().also(am::getMemoryInfo)
+        val gb = mi.totalMem / 1e9f
+        detailBudgetPx = when { am.isLowRamDevice || gb < 4.5f -> 2.2e6f; gb < 7f -> 4e6f; else -> 6.5e6f }
+    }
+    return detailBudgetPx
+}
+
 class GradedVideoView(context: Context, val key: String) : TextureView(context), TextureView.SurfaceTextureListener {
     init { ShaderCache.watch(this) }
     /** Given the decoder's surface when it is ready (true), and again just before it goes away (false). */
@@ -696,6 +746,8 @@ class GradedVideoView(context: Context, val key: String) : TextureView(context),
      * bitmaps, never into the video surface: without this a picture on the timeline showed as black.)
      */
     fun drawPicture(bmp: android.graphics.Bitmap) {
+        // Kept until a video frame takes its place: a surface that comes (again) later draws it then.
+        heldPicture = bmp
         val c = core ?: return
         c.handler.post {
             if (core !== c) return@post
@@ -710,6 +762,18 @@ class GradedVideoView(context: Context, val key: String) : TextureView(context),
                 drawNow()
             }.onFailure { android.util.Log.w("GradedVideoView", "picture not drawn", it) }
         }
+    }
+
+    @Volatile private var heldPicture: android.graphics.Bitmap? = null
+    /** The photo this view is to show (its file), or null while it shows video. */
+    @Volatile private var photo: String? = null
+
+    /** Shows the photo at [uri] (null: video). Read off the main thread once and kept while it is wanted; cheap to call often. */
+    fun setPhoto(uri: String?) {
+        if (uri == photo) return
+        photo = uri
+        if (uri == null) return
+        Photos.load(context.applicationContext, uri) { bmp -> if (photo == uri) drawPicture(bmp) }
     }
 
     /** Redraws the last frame soon (coalesced), e.g. after the grade changed. */
@@ -739,12 +803,65 @@ class GradedVideoView(context: Context, val key: String) : TextureView(context),
         core?.draw(this, s, tex, texM, w, h, hasFrame)
     }
 
+    // ---- blend mode ---------------------------------------------------------------------------------------------
+    private var blendShown = Blend.NORMAL
+
+    /**
+     * Draws this view onto what is under it (the lanes below) with blend mode [m]: the view's layer paint carries the
+     * mode, and the system compositor mixes it on the GPU as it draws the preview. (Its layer must not be drawn into
+     * a buffer of its own first, or there would be nothing under it to mix with: the preview gives blended lanes
+     * per-draw alpha instead.)
+     */
+    fun setBlend(m: Int) {
+        if (m == blendShown) return
+        blendShown = m
+        setLayerPaint(Blend.android(m)?.let { mode -> android.graphics.Paint().apply { blendMode = mode } })
+    }
+
+    // ---- detail when zoomed in ----------------------------------------------------------------------------------
+    // The view is moved and scaled as a whole on screen; a picture scaled up 3x would show this view's own pixels 3x
+    // over and look soft. So while its clip is zoomed in, the view draws into a larger buffer (shown shrunk to the
+    // view, then scaled back up on screen): as many pixels as the zoom asks for, no more than the source has, and
+    // within a memory budget for this phone.
+    private var viewW = 0
+    private var viewH = 0
+    private var detail = 1f
+
+    /** The buffer size for the view's own size. */
+    private fun bufferFor(width: Int, height: Int): Pair<Int, Int> =
+        (width * detail).toInt().coerceAtLeast(1) to (height * detail).toInt().coerceAtLeast(1)
+
+    /**
+     * [zoom] is the most the clip is scaled up on screen (its keyframes included), [sourceW] the picture's own width in
+     * pixels and [shownFrac] how much of the view's width the picture fills before scaling.
+     */
+    fun setDetail(zoom: Float, sourceW: Int, shownFrac: Float) {
+        val vw = viewW; val vh = viewH
+        if (vw <= 0 || vh <= 0) { pendingDetail = Triple(zoom, sourceW, shownFrac); return }
+        val bySource = if (sourceW > 0 && shownFrac > 0f) sourceW / (vw * shownFrac) else zoom
+        val byMemory = kotlin.math.sqrt(detailBudget(context) / (vw.toFloat() * vh))
+        // In steps, so a pinch does not reallocate the buffer every frame; never below the view's own size.
+        val want = minOf(zoom, bySource, byMemory, 4096f / maxOf(vw, vh)).coerceAtLeast(1f)
+        val z = if (want < 1.15f) 1f else (kotlin.math.round(want * 4f) / 4f)
+        if (abs(z - detail) < 0.01f) return
+        detail = z
+        val st = surfaceTexture ?: return
+        val (bw, bh) = bufferFor(vw, vh)
+        st.setDefaultBufferSize(bw, bh)
+        resized(bw, bh)
+    }
+    private var pendingDetail: Triple<Float, Int, Float>? = null
+
     override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+        viewW = width; viewH = height
+        pendingDetail?.let { (z, sw, f) -> pendingDetail = null; detail = 1f; setDetail(z, sw, f) }
+        val (bw0, bh0) = bufferFor(width, height)
+        if (detail > 1f) st.setDefaultBufferSize(bw0, bh0)
         val c = GlCore(key)
         core = c
         c.handler.post {
-            w = width
-            h = height
+            w = bw0
+            h = bh0
             outSt = st
             surfaceHdr = GradeGl.hdrOut && c.tenBit
             egl = c.windowSurface(st, surfaceHdr)
@@ -757,10 +874,11 @@ class GradedVideoView(context: Context, val key: String) : TextureView(context),
                     t.getTransformMatrix(texM)
                     frameAspect.let { if (!it.isNaN() && it > 0f) contentAspect = shapeOf(it) } // this frame's own clip's shape
                     hasFrame = true
-                    pictureOn = false
+                    // A frame of the clip before may still arrive after a photo is up; it does not take the photo's place.
+                    if (photo == null) { pictureOn = false; heldPicture = null }
                     lastFrameNs = t.timestamp
                     drawNow()
-                }
+                }.onFailure { GradeGl.report("frame", it.message ?: it.javaClass.simpleName) }
                 stillShown?.let { cb ->
                     stillShown = null
                     post(cb)
@@ -775,15 +893,31 @@ class GradedVideoView(context: Context, val key: String) : TextureView(context),
                 onInput?.invoke(surface, true)
             }
             drawNow()
+            heldPicture?.let { b -> post { if (core === c && heldPicture === b) drawPicture(b) } }
         }
         GradeGl.register(this)
     }
 
     override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
-        core?.handler?.post {
-            w = width
-            h = height
+        viewW = width; viewH = height
+        val (bw, bh) = bufferFor(width, height)
+        if (detail > 1f) st.setDefaultBufferSize(bw, bh)
+        resized(bw, bh)
+    }
+
+    /**
+     * Draws at the new buffer size. The surface has already handed out a buffer of the old size, so the first frame after
+     * a change goes into that one (off centre) and only the next has the new size: while paused nothing else would draw,
+     * so it is drawn again, and once more a little later for drivers that keep two ahead.
+     */
+    private fun resized(bw: Int, bh: Int) {
+        val c = core ?: return
+        c.handler.post {
+            w = bw
+            h = bh
             drawNow()
+            drawNow()
+            c.handler.postDelayed({ if (core === c && w == bw && h == bh) drawNow() }, 60L)
         }
     }
 
@@ -830,7 +964,11 @@ internal object ShaderCache {
         GLES20.glCompileShader(s)
         val ok = IntArray(1)
         GLES20.glGetShaderiv(s, GLES20.GL_COMPILE_STATUS, ok, 0)
-        if (ok[0] == 0) throw IllegalStateException("Grade shader: " + GLES20.glGetShaderInfoLog(s))
+        if (ok[0] == 0) {
+            val log = GLES20.glGetShaderInfoLog(s)
+            GradeGl.report("shader", log)
+            throw IllegalStateException("Grade shader: $log")
+        }
         return s
     }
 
@@ -1076,4 +1214,27 @@ open class ShaderService : android.app.Service() {
 /** The same for the picture program, in a second process, so both compile at once. */
 class ShaderImageService : ShaderService() {
     override val which = "i"
+}
+
+/** Photos as the preview draws them: upright, at most 4K on the long side, the last few kept while memory allows. */
+private object Photos {
+    private val exec = java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "photos").apply { priority = Thread.NORM_PRIORITY - 1 } }
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    private val kept = HashMap<String, java.lang.ref.SoftReference<android.graphics.Bitmap>>()
+
+    /** Calls [done] on the main thread: at once if it is in memory. */
+    fun load(app: Context, uri: String, done: (android.graphics.Bitmap) -> Unit) {
+        kept[uri]?.get()?.let { done(it); return }
+        exec.execute {
+            val bmp = runCatching {
+                android.graphics.ImageDecoder.decodeBitmap(android.graphics.ImageDecoder.createSource(app.contentResolver, android.net.Uri.parse(uri))) { d, info, _ ->
+                    d.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+                    d.setTargetColorSpace(android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB))
+                    val k = (3840f / maxOf(info.size.width, info.size.height)).coerceAtMost(1f)
+                    if (k < 1f) d.setTargetSize((info.size.width * k).toInt().coerceAtLeast(1), (info.size.height * k).toInt().coerceAtLeast(1))
+                }.let { if (it.config == android.graphics.Bitmap.Config.ARGB_8888) it else it.copy(android.graphics.Bitmap.Config.ARGB_8888, false) }
+            }.onFailure { android.util.Log.w("GradedVideoView", "photo not read", it) }.getOrNull() ?: return@execute
+            main.post { kept[uri] = java.lang.ref.SoftReference(bmp); done(bmp) }
+        }
+    }
 }

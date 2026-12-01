@@ -32,7 +32,7 @@ class LayerPlayer(context: Context, audioOnly: Boolean = false, val probeName: S
     /** [imageMime] is set for a still picture, which plays for the clip's length instead of being cut from a file. */
     class Item(val clip: Clip, val source: String, val toEnd: Boolean, val imageMime: String? = null) {
         /** Built once: it is compared several times every frame. */
-        val key: String = "$source|${clip.inUs}|${clip.outUs}|${clip.speed}"
+        val key: String = "$source|${clip.inUs}|${clip.outUs}|${clip.speed}|${clip.ramp}"
     }
 
     /**
@@ -136,7 +136,7 @@ class LayerPlayer(context: Context, audioOnly: Boolean = false, val probeName: S
 
     /** The timeline time of the frame this lane has on screen for [current], or null if it is not showing it. */
     fun shownTimelineUs(current: Item): Long? =
-        shownFrameUs(current)?.let { current.clip.startUs + ((it - current.clip.inUs) / current.clip.speed).toLong() }
+        shownFrameUs(current)?.let { current.clip.startUs + current.clip.localOfSrc(it) }
 
     /** The last frame on screen for [current], as time in its file, or null if this lane is not showing it. */
     fun shownFrameUs(current: Item): Long? {
@@ -160,10 +160,20 @@ class LayerPlayer(context: Context, audioOnly: Boolean = false, val probeName: S
     private val measureLanding = booleanArrayOf(false, false)
     private var volume = 1f
 
+    private fun params(k: Int) = PlaybackParameters(speed[k] * clipSpeed[k] * rate, 2.0.pow(pitch[k] / 12.0).toFloat())
+
+    /** How fast the timeline itself is playing (half speed while marking beats); the pitch is kept. */
+    var rate = 1f
+        set(v) {
+            if (v == field) return
+            field = v
+            for (k in players.indices) players[k].playbackParameters = params(k)
+        }
+
     private fun setSpeed(k: Int, v: Float) {
         if (v == speed[k]) return
         speed[k] = v
-        players[k].playbackParameters = PlaybackParameters(v * clipSpeed[k], 2.0.pow(pitch[k] / 12.0).toFloat())
+        players[k].playbackParameters = params(k)
     }
 
     fun setVolume(v: Float) {
@@ -181,9 +191,9 @@ class LayerPlayer(context: Context, audioOnly: Boolean = false, val probeName: S
         probe("p$k LOAD start=${item.clip.startUs / 1000}ms local=${localUs / 1000}ms")
         loaded[k] = item.key
         held[k].value = item.clip.id
-        if (clipSpeed[k] != item.clip.speed) {
-            clipSpeed[k] = item.clip.speed
-            players[k].playbackParameters = PlaybackParameters(speed[k] * clipSpeed[k], 2.0.pow(pitch[k] / 12.0).toFloat())
+        if (clipSpeed[k] != item.clip.speedAt(localUs)) {
+            clipSpeed[k] = item.clip.speedAt(localUs)
+            players[k].playbackParameters = params(k)
         }
         seekStartedAt[k] = 0L
         val media = if (item.imageMime != null) {
@@ -196,7 +206,7 @@ class LayerPlayer(context: Context, audioOnly: Boolean = false, val probeName: S
                     .build()
             ).build()
         val t0 = System.nanoTime()
-        players[k].setMediaItem(media, (localUs * item.clip.speed).toLong() / 1000L)
+        players[k].setMediaItem(media, (item.clip.srcAt(localUs) - item.clip.inUs) / 1000L)
         players[k].prepare()
         probe("p$k load took %.1fms".format((System.nanoTime() - t0) / 1e6))
         return true
@@ -222,7 +232,7 @@ class LayerPlayer(context: Context, audioOnly: Boolean = false, val probeName: S
                 // How far off the parked clip arrived: learn from it, so the next cut starts on time.
                 val p = players[active]
                 if (p.isPlaying) {
-                    val err = ((p.currentPosition * 1000L) / current.clip.speed).toLong() - (clockUs - current.clip.startUs)
+                    val err = current.clip.localOfSrc(current.clip.inUs + p.currentPosition * 1000L) - (clockUs - current.clip.startUs)
                     startLeadUs = (startLeadUs - err / 2).coerceIn(0L, 900_000L)
                     probe("SWITCH err ${err / 1000}ms -> lead ${startLeadUs / 1000}ms")
                 } else probe("SWITCH to a player not yet playing")
@@ -254,10 +264,17 @@ class LayerPlayer(context: Context, audioOnly: Boolean = false, val probeName: S
     private fun follow(k: Int, item: Item, localUs: Long, playing: Boolean, exact: Boolean) {
         val p = players[k]
         val fresh = load(k, item, localUs)
-        // The player's position is in the source, which runs at the clip's speed against the timeline.
-        val sp = item.clip.speed
+        // The player's position is in the source, which runs at the clip's speed (or its ramp's) against the timeline.
+        val c = item.clip
+        if (c.ramp.isNotEmpty()) {
+            val v = c.speedAt(localUs)
+            if (abs(v - clipSpeed[k]) > clipSpeed[k] * 0.03f) {
+                clipSpeed[k] = v
+                p.playbackParameters = params(k)
+            }
+        }
         // Positive: this lane is ahead of the timeline clock. Negative: behind (in timeline time).
-        val error = ((p.currentPosition * 1000L) / sp).toLong() - localUs
+        val error = c.localOfSrc(c.inUs + p.currentPosition * 1000L) - localUs
         if (!playing) {
             setSpeed(k, 1f)
             if (p.playWhenReady) p.pause()
@@ -265,7 +282,7 @@ class LayerPlayer(context: Context, audioOnly: Boolean = false, val probeName: S
                 val now = SystemClock.uptimeMillis()
                 if (light && pausedSeekAt[k] != 0L && now - pausedSeekAt[k] < 250L) return
                 pausedSeekAt[k] = now
-                p.seekTo((localUs * sp).toLong() / 1000L)
+                p.seekTo((c.srcAt(localUs) - c.inUs) / 1000L)
             }
             return
         }
@@ -285,7 +302,7 @@ class LayerPlayer(context: Context, audioOnly: Boolean = false, val probeName: S
                 setSpeed(k, 1f)
                 seekStartedAt[k] = SystemClock.elapsedRealtime()
                 measureLanding[k] = true
-                p.seekTo(((localUs + seekAheadUs) * sp).toLong() / 1000L)
+                p.seekTo((c.srcAt(localUs + seekAheadUs) - c.inUs) / 1000L)
             }
             // Within the better part of a second either way: catch up by running a little faster or slower (the
             // pitch is kept). A seek would freeze the picture while it buffers; this never stops it.
@@ -344,7 +361,7 @@ class LayerPlayer(context: Context, audioOnly: Boolean = false, val probeName: S
         sound[k].target = (now ?: SoundNow(gain = 0f)).let { it.copy(gain = it.gain * volume) }
         if (semis != pitch[k]) {
             pitch[k] = semis
-            players[k].playbackParameters = PlaybackParameters(speed[k] * clipSpeed[k], 2.0.pow(semis / 12.0).toFloat())
+            players[k].playbackParameters = params(k)
         }
     }
 
@@ -356,7 +373,7 @@ class LayerPlayer(context: Context, audioOnly: Boolean = false, val probeName: S
     /** Timeline time according to this lane, if it is actually playing [current]; the editor may use it as the clock. */
     fun clockOf(current: Item): Long? {
         val p = players[active]
-        return if (loaded[active] == current.key && p.isPlaying) current.clip.startUs + (p.currentPosition * 1000L / current.clip.speed).toLong() else null
+        return if (loaded[active] == current.key && p.isPlaying) current.clip.startUs + current.clip.localOfSrc(current.clip.inUs + p.currentPosition * 1000L) else null
     }
 
     /**

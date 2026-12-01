@@ -16,6 +16,25 @@ import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.sqrt
+
+/**
+ * A file's sound for drawing: [WaveformCache.FINE_PER_SEC] values a second of its loudest moment ([peak]) and of how
+ * loud it is on the whole ([rms]).
+ */
+class Wave(val peak: ByteArray, val rms: ByteArray) {
+    /** Both again with only the loudest of every [COARSE] values, for graphs of long stretches. */
+    val peakCoarse by lazy { coarse(peak) }
+    val rmsCoarse by lazy { coarse(rms) }
+
+    private fun coarse(d: ByteArray) = ByteArray((d.size + COARSE - 1) / COARSE) { k ->
+        var m = 0
+        for (i in k * COARSE until minOf(d.size, (k + 1) * COARSE)) m = maxOf(m, d[i].toInt() and 0xFF)
+        m.toByte()
+    }
+
+    companion object { const val COARSE = 32 }
+}
 
 /**
  * Audio peaks for drawing waveforms: one byte per 1/[PEAKS_PER_SEC] s, built once per file
@@ -33,15 +52,30 @@ class WaveformCache(private val context: Context) {
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "waveform").apply { isDaemon = true; priority = Thread.MIN_PRIORITY + 1 } }
     private val main = Handler(Looper.getMainLooper())
 
+    private val fine = ConcurrentHashMap<String, Wave>()
+
+    /** The loudest moments, [PEAKS_PER_SEC] a second (measuring: pauses, ducking, normalizing). */
     fun get(a: MediaAsset): ByteArray? = peaks[a.uri]
+
+    /** The same sound in full detail, for graphs. */
+    fun wave(a: MediaAsset): Wave? = fine[a.uri]
 
     fun request(a: MediaAsset) {
         if (!a.hasAudio || !requested.add(a.uri)) return
         worker.execute {
-            val f = File(dir, "${a.uri.hashCode().toUInt()}_${a.durationUs}.pk")
-            val data = if (f.exists()) f.readBytes() else build(Uri.parse(a.uri))?.also { f.writeBytes(it) }
-            if (data != null && data.isNotEmpty()) {
-                peaks[a.uri] = data
+            val name = "${a.uri.hashCode().toUInt()}_${a.durationUs}"
+            val f = File(dir, "$name.wave")
+            val data = if (f.exists()) f.readBytes() else build(Uri.parse(a.uri))?.also {
+                f.writeBytes(it)
+                File(dir, "$name.pk").delete() // the coarser file of earlier versions
+            }
+            if (data != null && data.size >= 2) {
+                // Peak and average, one after the other.
+                val n = data.size / 2
+                val w = Wave(ByteArray(n) { data[it * 2] }, ByteArray(n) { data[it * 2 + 1] })
+                val per = FINE_PER_SEC / PEAKS_PER_SEC
+                fine[a.uri] = w
+                peaks[a.uri] = ByteArray(n / per) { k -> (0 until per).maxOf { w.peak[k * per + it].toInt() and 0xFF }.toByte() }
                 main.post { version++ }
             }
         }
@@ -62,7 +96,8 @@ class WaveformCache(private val context: Context) {
                 }
             }
             val f = format ?: return null
-            codec = MediaCodec.createDecoderByType(f.getString(MediaFormat.KEY_MIME)!!)
+            AudioCodecs.prepare(f)
+            codec = AudioCodecs.decoder(f.getString(MediaFormat.KEY_MIME)!!)
             codec.configure(f, null, null, 0)
             codec.start()
             var rate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE)
@@ -71,7 +106,10 @@ class WaveformCache(private val context: Context) {
             val info = MediaCodec.BufferInfo()
             var inputDone = false
             var peak = 0
+            var sum = 0.0
             var inBucket = 0
+            var frame = 0L
+            var bucketEnd = 0L
             var idle = 0
             while (idle < 500) {
                 if (!inputDone) {
@@ -93,19 +131,23 @@ class WaveformCache(private val context: Context) {
                     channels = codec.outputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
                 } else if (o >= 0) {
                     idle = 0
-                    val perBucket = rate / PEAKS_PER_SEC
+                    if (bucketEnd == 0L) bucketEnd = (rate / FINE_PER_SEC).toLong()
                     val pcm = codec.getOutputBuffer(o)!!.order(ByteOrder.nativeOrder()).asShortBuffer()
                     val frames = info.size / 2 / channels
                     var k = 0
-                    // One channel is enough for a picture of the sound.
+                    // Every channel counts, so a sound on one side only is seen too.
                     for (n in 0 until frames) {
-                        val v = abs(pcm.get(k).toInt())
-                        k += channels
+                        var v = 0
+                        for (ch in 0 until channels) v = maxOf(v, abs(pcm.get(k++).toInt()))
                         if (v > peak) peak = v
-                        if (++inBucket >= perBucket) {
+                        sum += v.toDouble() * v
+                        inBucket++
+                        if (++frame >= bucketEnd) {
                             out.write(minOf(255, peak * 255 / 32768))
-                            peak = 0
-                            inBucket = 0
+                            out.write(minOf(255, (sqrt(sum / inBucket) * 255 / 32768).toInt()))
+                            peak = 0; sum = 0.0; inBucket = 0
+                            // Counted from the start, so a rate that does not divide evenly never drifts.
+                            bucketEnd = (out.size() / 2 + 1L) * rate / FINE_PER_SEC
                         }
                     }
                     codec.releaseOutputBuffer(o, false)
@@ -124,5 +166,6 @@ class WaveformCache(private val context: Context) {
 
     companion object {
         const val PEAKS_PER_SEC = 50
+        const val FINE_PER_SEC = 300
     }
 }

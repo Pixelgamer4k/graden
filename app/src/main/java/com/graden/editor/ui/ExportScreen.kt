@@ -333,6 +333,18 @@ fun ExportScreen(vm: EditorViewModel) {
                         )
                     }
                     KDivider()
+                    run {
+                        var folder by remember { mutableStateOf(com.graden.editor.export.ExportFolder.label(context)) }
+                        val pick = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()) { uri ->
+                            if (uri != null) { com.graden.editor.export.ExportFolder.set(context, uri); folder = com.graden.editor.export.ExportFolder.label(context) }
+                        }
+                        KRow("Save to") {
+                            Text(folder, color = Kit.Accent, fontSize = 15.sp, maxLines = 1, modifier = Modifier.clickable { pick.launch(null) })
+                            if (com.graden.editor.export.ExportFolder.tree(context) != null) Text("  Reset", color = Kit.Dim, fontSize = 13.sp,
+                                modifier = Modifier.clickable { com.graden.editor.export.ExportFolder.set(context, null); folder = com.graden.editor.export.ExportFolder.label(context) })
+                        }
+                    }
+                    KDivider()
                     KRow("Format") {
                         KSegmented(Container.entries.map { if (it == Container.MOV) "MOV" else "MP4" }, Container.entries.indexOf(s.container), Modifier.width(140.dp)) { i ->
                             change { it.copy(container = Container.entries[i]) }

@@ -14,7 +14,9 @@ import kotlin.math.roundToInt
 object MediaProbe {
     /** Reads container/track metadata only; returns null if there is no video track. */
     fun probe(context: Context, uri: Uri): MediaAsset? {
+        // A plain file (a freeze frame, a saved still) has no type from the resolver: it is read from its extension.
         val type = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+            ?: uri.lastPathSegment?.substringAfterLast('.', "")?.lowercase()?.let { android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(it) }
         if (type?.startsWith("image/") == true) return picture(context, uri, type)
         val ex = MediaExtractor()
         try {

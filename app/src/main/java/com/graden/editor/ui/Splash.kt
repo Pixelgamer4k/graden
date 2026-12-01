@@ -31,9 +31,11 @@ internal fun Splash(vm: EditorViewModel) {
     val p by animateFloatAsState(vm.startupProgress, tween(260), label = "startup")
     Box(Modifier.fillMaxSize().background(Palette.Bg), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("Graden", color = Palette.Text, fontSize = 40.sp, fontWeight = FontWeight.Bold)
+            Logo(108.dp, glow = true)
+            Spacer(Modifier.height(20.dp))
+            InInter { Text("Graden", color = Palette.Text, fontSize = 34.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = (-1.2).sp) }
             Spacer(Modifier.height(6.dp))
-            Text("Getting everything ready", color = Palette.TextDim, fontSize = 13.sp)
+            InInter { Text("Getting everything ready", color = Palette.TextDim, fontSize = 13.sp) }
             Spacer(Modifier.height(26.dp))
             Box(Modifier.width(180.dp).height(4.dp).clip(RoundedCornerShape(2.dp)).background(Color(0xFF22232A))) {
                 Box(Modifier.fillMaxWidth(p.coerceIn(0.02f, 1f)).height(4.dp).clip(RoundedCornerShape(2.dp))

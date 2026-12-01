@@ -110,9 +110,9 @@ fun CropPage(vm: EditorViewModel, soon: (String) -> Unit) {
         Modifier.fillMaxSize().background(Color.Black).clickable(remember { MutableInteractionSource() }, null) {}.systemBarsPadding()
     ) {
         Row(Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(Lucide.X, "Cancel", tint = Palette.Text, modifier = Modifier.size(44.dp).clip(CircleShape).clickable { vm.closeCrop() }.padding(11.dp))
-            Text("Crop", color = Palette.Text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f).padding(start = 4.dp))
-            Icon(Lucide.Check, "Apply", tint = Palette.Accent, modifier = Modifier.size(44.dp).clip(CircleShape).clickable { vm.applyCrop() }.padding(10.dp))
+            BarKey(Lucide.X, "Cancel") { vm.closeCrop() }
+            Text("Crop", color = Palette.Text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f).padding(start = 12.dp))
+            DoneKey { vm.applyCrop() }
         }
 
         // The picture above the controls; on a phone on its side, beside them.
@@ -258,14 +258,13 @@ fun CropPage(vm: EditorViewModel, soon: (String) -> Unit) {
             )
         }
 
-        Column(Modifier.fillMaxWidth().background(Color(0xFF1E1F25)).then(if (side) Modifier.fillMaxHeight().verticalScroll(rememberScrollState()) else Modifier).padding(vertical = 12.dp)) {
+        Column(Modifier.fillMaxWidth().background(Color(0xFF17181D)).then(if (side) Modifier.fillMaxHeight().verticalScroll(rememberScrollState()) else Modifier).padding(vertical = 12.dp)) {
             // Shapes
             Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 for (r in ratios) {
                     val on = r === ratio
                     Column(
-                        Modifier.width(58.dp).clip(RoundedCornerShape(10.dp)).background(if (on) Color(0xFF2A1F15) else Color(0xFF2C2D34))
-                            .border(1.dp, if (on) Palette.Accent else Color.Transparent, RoundedCornerShape(10.dp)).clickable { applyRatio(r) }
+                        Modifier.width(58.dp).raised(RoundedCornerShape(13.dp)).then(if (on) Modifier.background(Color(0x33F0872B)).border(1.dp, Palette.Accent, RoundedCornerShape(13.dp)) else Modifier).clickable { applyRatio(r) }
                             .padding(vertical = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
@@ -320,7 +319,7 @@ fun CropPage(vm: EditorViewModel, soon: (String) -> Unit) {
 @Composable
 private fun Action(icon: ImageVector, label: String, modifier: Modifier, on: Boolean = false, onClick: () -> Unit) {
     Column(
-        modifier.clip(RoundedCornerShape(10.dp)).background(if (on) Color(0xFF2A1F15) else Color(0xFF2C2D34)).clickable(onClick = onClick).padding(vertical = 9.dp),
+        modifier.raised(RoundedCornerShape(13.dp)).then(if (on) Modifier.background(Color(0x33F0872B)) else Modifier).clickable(onClick = onClick).padding(vertical = 9.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Icon(icon, null, tint = if (on) Palette.Accent else Palette.Text, modifier = Modifier.size(20.dp))

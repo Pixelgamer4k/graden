@@ -340,7 +340,8 @@ vec2 stabUv(vec2 p) {
     q = clamp(q, 0.0, 1.0);
     return vec2(q.x, up ? 1.0 - q.y : q.y);
 }
-vec3 raw(vec2 p) { vec2 s = stabUv(p); return texture2D(uSrc, (uTex * vec4(s, 0.0, 1.0)).xy).rgb; }
+vec3 tap(vec2 s) { return texture2D(uSrc, (uTex * vec4(s, 0.0, 1.0)).xy).rgb; }
+vec3 raw(vec2 p) { return tap(stabUv(p)); }
 // The colour space transform is part of reading each sample in.
 vec3 cst(vec3 r) { return xform(rawDev(r), uXf[0], uXf[1], uXfY[0], uCstM); }
 float luma(vec3 c) { return dot(c, LUMA); }

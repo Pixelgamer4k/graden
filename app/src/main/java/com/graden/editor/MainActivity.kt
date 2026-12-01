@@ -21,6 +21,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge(SystemBarStyle.dark(Color.TRANSPARENT), SystemBarStyle.dark(Color.TRANSPARENT))
         super.onCreate(savedInstanceState)
         TextFonts.assets = applicationContext.assets
+        TextFonts.userDir = java.io.File(applicationContext.filesDir, "fonts")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         // Every phone, tablet and foldable turns with the screen, as the phone's own auto-rotate setting says; the layout
         // follows the window's shape (see EditorScreen).

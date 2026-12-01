@@ -1,4 +1,5 @@
 package com.graden.editor.ui
+import androidx.compose.ui.draw.drawWithContent
 
 import android.view.HapticFeedbackConstants
 import androidx.compose.animation.AnimatedVisibility
@@ -53,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.res.imageResource
 import androidx.compose.ui.unit.sp
 
 /**
@@ -82,6 +84,44 @@ object Kit {
     /** The light catching a raised edge: brighter at the top. */
     val Rim = Brush.verticalGradient(listOf(Color(0x2EFFFFFF), Color(0x08FFFFFF)))
     val PrimaryRim = Brush.verticalGradient(listOf(Color(0x80FFE3C2), Color(0x14FFFFFF)))
+}
+
+/**
+ * A raised control: a soft shadow under it, lit from above, with the light catching its top edge. [on] gives the
+ * accent version (orange, glossy); [flat] a quieter one for controls that sit inside a raised panel already.
+ */
+fun Modifier.raised(shape: androidx.compose.ui.graphics.Shape, on: Boolean = false, elevation: androidx.compose.ui.unit.Dp = 3.dp): Modifier =
+    this.shadow(elevation, shape, ambientColor = Color.Black, spotColor = if (on) Kit.Accent.copy(alpha = 0.6f) else Color.Black)
+        .clip(shape)
+        .background(if (on) Kit.Primary else Kit.RaisedFill)
+        .border(1.dp, if (on) Kit.PrimaryRim else Kit.Rim, shape)
+        .drawWithContent {
+            drawContent()
+            // A faint sheen over the top half: the reflection that makes it read as a physical button.
+            drawRect(Brush.verticalGradient(listOf(Color.White.copy(alpha = if (on) 0.16f else 0.05f), Color.Transparent), 0f, size.height * 0.55f), size = size.copy(height = size.height * 0.55f))
+        }
+
+/** A raised panel that holds controls (the transport, the toolbar): deeper shadow, a gentle gradient, a lit rim. */
+fun Modifier.panel(shape: androidx.compose.ui.graphics.Shape): Modifier =
+    this.shadow(7.dp, shape, ambientColor = Color.Black, spotColor = Color.Black)
+        .clip(shape)
+        .background(Brush.verticalGradient(listOf(Color(0xFF1C1D24), Color(0xFF15161B))))
+        .border(1.dp, Brush.verticalGradient(listOf(Color(0x1FFFFFFF), Color(0x06FFFFFF))), shape)
+
+/** Graden's ribbon, [high] tall, on whatever is behind it; [glow] puts a little of its own light around it. */
+@Composable
+fun Logo(high: Dp, modifier: Modifier = Modifier, label: String? = null, glow: Boolean = false) {
+    androidx.compose.foundation.Image(
+        androidx.compose.ui.graphics.ImageBitmap.imageResource(com.graden.editor.R.drawable.graden_mark), label,
+        modifier.size(high * 1.253f, high).drawWithContent {
+            if (glow) {
+                val r = size.width * 0.8f
+                drawCircle(Brush.radialGradient(listOf(Color(0x40FF3D8B), Color(0x148A4DFF), Color.Transparent), center, r), r, center)
+            }
+            drawContent()
+        },
+        filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
+    )
 }
 
 /** The small handle at the top of a sheet. */
@@ -149,7 +189,7 @@ fun KRow(
     Row(
         Modifier.fillMaxWidth().heightIn(min = 54.dp).then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically,
     ) {
         icon?.let {
             Box(Modifier.size(30.dp).clip(RoundedCornerShape(8.dp)).background(Kit.Raised), contentAlignment = Alignment.Center) {
@@ -174,7 +214,7 @@ fun KValue(text: String, color: Color = Kit.Dim) {
 
 /** A segmented control whose selection slides between its parts. */
 @Composable
-fun KSegmented(options: List<String>, selected: Int, modifier: Modifier = Modifier, onPick: (Int) -> Unit) {
+fun KSegmented(options: List<String>, selected: Int, modifier: Modifier = Modifier, size: androidx.compose.ui.unit.TextUnit = 13.sp, onPick: (Int) -> Unit) {
     val view = LocalView.current
     BoxWithConstraints(modifier.height(36.dp).clip(RoundedCornerShape(11.dp)).background(Color(0xFF101115)).padding(3.dp)) {
         val w = maxWidth / options.size.coerceAtLeast(1)
@@ -188,7 +228,7 @@ fun KSegmented(options: List<String>, selected: Int, modifier: Modifier = Modifi
                 },
                 contentAlignment = Alignment.Center,
             ) {
-                Text(o, color = if (i == selected) Kit.Text else Kit.Dim, fontSize = 13.sp, fontWeight = if (i == selected) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1)
+                Text(o, color = if (i == selected) Kit.Text else Kit.Dim, fontSize = size, softWrap = false, fontWeight = if (i == selected) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1)
             }
         }
     }
@@ -203,7 +243,7 @@ fun KChips(options: List<String>, selected: Int, modifier: Modifier = Modifier, 
             val on = i == selected
             Text(
                 o, color = if (on) Kit.Ink else Kit.Text, fontSize = 13.5.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1,
-                modifier = Modifier.clip(CircleShape).background(if (on) Kit.Text else Kit.Raised).clickable {
+                modifier = Modifier.padding(vertical = 4.dp).then(if (on) Modifier.shadow(3.dp, CircleShape).clip(CircleShape).background(Kit.Text) else Modifier.raised(CircleShape)).clickable {
                     if (!on) view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     onPick(i)
                 }.padding(horizontal = 15.dp, vertical = 8.dp),

@@ -1,4 +1,6 @@
 package com.graden.editor.ui
+import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.layout.requiredWidth
 
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.composed
@@ -111,6 +113,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
 import com.graden.editor.DeviceProfiler
 import com.graden.editor.EditorViewModel
+import com.graden.editor.opacityAt
+import com.graden.editor.tfAt
 import com.graden.editor.EditorViewModel.Selection
 import com.graden.editor.timecode
 import kotlin.math.min
@@ -292,23 +296,27 @@ fun EditorScreen(vm: EditorViewModel) {
             )
     }
     var mediaDocked by remember { mutableStateOf(false) }
-    Box(Modifier.fillMaxSize().background(Palette.Bg)) {
+    val stage = remember { PreviewStage() }
+    val dock = rememberDock(vm)
+    Box(Modifier.fillMaxSize().background(Palette.Bg).onGloballyPositioned { stage.origin = it.positionInRoot() }) {
         val topBar: @Composable () -> Unit = {
-            when {
-                vm.colorOpen -> ColorTopBar(vm)
-                vm.stabOpen -> StabTopBar(vm)
-                vm.cinemaOpen -> CinemaTopBar(vm)
-                vm.soundClipId != null -> SoundTopBar(vm)
-                else -> HostBar(vm, soon, onClose = { vm.closeProject() }, onSettings = { settingsOpen = true })
+            Box(Modifier.pageMotion(Edge.FADE)) {
+                when (LocalPage.current) {
+                    Page.COLOR -> ColorTopBar(vm)
+                    Page.STAB -> StabTopBar(vm)
+                    Page.CINEMA -> CinemaTopBar(vm)
+                    Page.SOUND -> SoundTopBar(vm)
+                    Page.EDIT -> HostBar(vm, soon, onClose = { vm.closeProject() }, onSettings = { settingsOpen = true })
+                }
             }
         }
         val body: @Composable ColumnScope.() -> Unit = {
-            when {
-                vm.colorOpen -> ColorBody(vm, Modifier.weight(1f))
-                vm.stabOpen -> StabBody(vm, Modifier.weight(1f))
-                vm.cinemaOpen -> CinemaBody(vm, Modifier.weight(1f))
-                vm.soundClipId != null -> SoundBody(vm, soon, Modifier.fillMaxWidth().weight(1f))
-                else -> EditBody(vm, soon) { timelineBounds = it }
+            when (LocalPage.current) {
+                Page.COLOR -> ColorBody(vm, Modifier.weight(1f))
+                Page.STAB -> StabBody(vm, Modifier.weight(1f))
+                Page.CINEMA -> CinemaBody(vm, Modifier.weight(1f))
+                Page.SOUND -> SoundBody(vm, soon, Modifier.fillMaxWidth().weight(1f))
+                Page.EDIT -> EditBody(vm, soon) { timelineBounds = it }
             }
         }
         // The navigation bar is always hidden here, so no room is kept for it: when it slides away (after unfolding,
@@ -316,14 +324,15 @@ fun EditorScreen(vm: EditorViewModel) {
         // so they are kept clear of its rounded corners.
         val corner = screenCornerInset()
         if (vm.fullscreen) FullPlayer(vm)
-        else BoxWithConstraints(Modifier.fillMaxSize().statusBarsPadding().displayCutoutPadding().padding(bottom = corner).onGloballyPositioned { originY = it.positionInWindow().y }) {
+        else {
+        BoxWithConstraints(Modifier.fillMaxSize().background(Ground).statusBarsPadding().displayCutoutPadding().padding(bottom = corner).onGloballyPositioned { originY = it.positionInWindow().y }) {
             // The layout follows the window, never the device: rotating, folding, split screen and resizing all just
             // measure again. Every size is a share of the window with limits, so screens a little bigger or smaller,
             // or a fold a little off centre, still come out right.
             val w = maxWidth
             val h = maxHeight
             val fold = vm.fold
-            val modes = vm.colorOpen || vm.stabOpen || vm.cinemaOpen || vm.soundClipId != null
+            val nowPage = vm.page
             val shape = when {
                 // Half open with the fold across: the picture above it, the controls below (laptop or flex mode).
                 fold != null && fold.halfOpen && fold.horizontal && h >= 400.dp -> EditorLayout.TABLETOP
@@ -337,75 +346,106 @@ fun EditorScreen(vm: EditorViewModel) {
                 // Tablets upright.
                 else -> EditorLayout.TALL
             }
-            // Stabilize and Cinema bring their own page; Color opens in the tablet layout's side panel instead.
-            val pages = vm.stabOpen || vm.cinemaOpen
             // Any landscape window gets the compact timeline.
             SideEffect { vm.timelineCompact = w > h }
-            SideEffect { mediaDocked = (shape == EditorLayout.STUDIO && !pages) || ((shape == EditorLayout.SIDE || shape == EditorLayout.TALL) && !modes) }
+            SideEffect {
+                val modes = nowPage != Page.EDIT
+                val pages = nowPage == Page.STAB || nowPage == Page.CINEMA
+                mediaDocked = (shape == EditorLayout.STUDIO && !pages) || ((shape == EditorLayout.SIDE || shape == EditorLayout.TALL) && !modes)
+            }
             LaunchedEffect(shape) { android.util.Log.i("GradenLayout", "$shape ${w.value.toInt()}x${h.value.toInt()} dp") }
-            val line = Color(0xFF1C1E24)
+            // A page opens over the editor (which stays under it until it has arrived) and leaves over it again, so
+            // neither way is there a moment with nothing on screen.
+            androidx.compose.animation.AnimatedContent(
+                nowPage, Modifier.fillMaxSize(),
+                transitionSpec = {
+                    androidx.compose.animation.ContentTransform(
+                        androidx.compose.animation.EnterTransition.None, androidx.compose.animation.ExitTransition.KeepUntilTransitionsFinished,
+                        targetContentZIndex = if (targetState == Page.EDIT) 0f else 1f, sizeTransform = null,
+                    )
+                },
+                label = "page",
+            ) { page ->
+            androidx.compose.runtime.CompositionLocalProvider(LocalPage provides page, LocalPageScope provides this, LocalPreviewStage provides stage) {
+            val modes = page != Page.EDIT
+            // Stabilize and Cinema bring their own page; Color opens in the tablet layout's side panel instead.
+            val pages = page == Page.STAB || page == Page.CINEMA
             when (shape) {
                 // Upright phones and tablets: rounded cards on a darker ground, so the picture, the timeline and the
                 // tools (or an open page) each read as their own part.
                 // Upright phone, editing: the picture and the timeline share the height, split by a grip that is dragged
                 // live (down: a bigger picture; up: more timeline) and double-tapped back to the usual square picture.
+                // A tool's settings dock under the timeline; both give up height for them and stay in view.
                 EditorLayout.PHONE -> if (!modes) {
                     val hPx = with(LocalDensity.current) { h.toPx() }
                     // As designed: the top bar plus a square picture the full width; the rest is the timeline.
                     val usual = (1f - (w + 64.dp) / h).coerceIn(0.3f, 0.75f)
                     val share = if (phoneShare < 0f) usual else phoneShare
-                    Column(Modifier.fillMaxSize().background(Ground).padding(horizontal = 5.dp, vertical = 4.dp)) {
-                        Column(Modifier.fillMaxWidth().weight(1f - share).pane()) {
-                            topBar()
-                            Preview(vm, Modifier.fillMaxWidth().weight(1f))
+                    val docked = vm.dock != null
+                    Column(Modifier.fillMaxSize().padding(horizontal = 5.dp, vertical = 4.dp)) {
+                        // While something is docked, what is left is shared so the timeline keeps its ruler and two lanes.
+                        val lower by animateFloatAsState(if (docked) 0.54f else share, spring(0.9f, 420f), label = "share")
+                        val now = if (docked || kotlin.math.abs(lower - share) > 0.004f && dock.kind != null) lower else share
+                        Column(Modifier.fillMaxWidth().weight(1f - now).pane()) {
+                            AnimatedVisibility(!docked, enter = expandVertically(spring(0.9f, 420f)) + fadeIn(), exit = shrinkVertically(spring(0.9f, 420f)) + fadeOut()) { topBar() }
+                            PreviewSlot(Modifier.fillMaxWidth().weight(1f))
                         }
-                        SplitGrip(hPx, share, 0.3f, 0.75f, usual) { phoneShare = it }
-                        Column(Modifier.fillMaxWidth().weight(share), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        SplitGrip(hPx, share, 0.3f, 0.75f, usual) { if (!docked) phoneShare = it }
+                        Column(Modifier.fillMaxWidth().weight(now).pageMotion(Edge.UNDER), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             Column(Modifier.fillMaxWidth().weight(1f).pane()) { EditBody(vm, soon, tools = false) { timelineBounds = it } }
-                            AnimatedVisibility(vm.selection != Selection.NONE, enter = expandVertically(spring(0.8f, 500f)) + fadeIn(), exit = shrinkVertically(spring(0.9f, 600f)) + fadeOut()) {
+                            AnimatedVisibility(vm.selection != Selection.NONE && !docked, enter = expandVertically(spring(0.8f, 500f)) + fadeIn(), exit = shrinkVertically(spring(0.9f, 600f)) + fadeOut()) {
                                 Box(Modifier.fillMaxWidth().pane()) { Tools(vm, soon) }
                             }
                         }
+                        if (dock.kind != null) {
+                            val dockH = (h * 0.41f).coerceIn(286.dp, 400.dp)
+                            DockPanel(vm, dock, Edge.BOTTOM, Modifier.fillMaxWidth().dockHeight(dock, dockH).padding(top = 5.dp))
+                        }
                     }
                 } else Column(
-                    Modifier.fillMaxSize().background(Ground).padding(horizontal = 5.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(5.dp),
+                    Modifier.fillMaxSize().padding(horizontal = 5.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    Column(Modifier.fillMaxWidth().pane()) { topBar(); Preview(vm) }
-                    Column(Modifier.fillMaxWidth().weight(1f).pane()) { body() }
+                    Column(Modifier.fillMaxWidth().pageMotion(Edge.FADE).pane()) {
+                        topBar()
+                        // While grading the scopes and wheels need the room, so the picture's area is wide there.
+                        PreviewSlot(Modifier.fillMaxWidth().aspectRatio(maxOf(vm.meta.aspect, 1.78f)))
+                    }
+                    Column(Modifier.fillMaxWidth().weight(1f).pageMotion(Edge.BOTTOM).pane()) { body() }
                 }
                 EditorLayout.TALL -> Column(
-                    Modifier.fillMaxSize().background(Ground).padding(horizontal = 5.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(5.dp),
+                    Modifier.fillMaxSize().padding(horizontal = 5.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    Column(Modifier.fillMaxWidth().pane()) {
+                    Column(Modifier.fillMaxWidth().then(if (modes) Modifier.pageMotion(Edge.FADE) else Modifier).pane()) {
                         topBar()
-                        if (shape == EditorLayout.TALL) {
-                            // Upright tablet: the picture as tall as its shape needs at the full width, but never more
-                            // than half the screen (a third while a page like Color needs the room).
-                            val need = w / vm.meta.aspect.coerceAtLeast(0.4f) + 8.dp
-                            Preview(vm, Modifier.fillMaxWidth().height(need.coerceIn(h * 0.28f, h * (if (modes) 0.38f else 0.5f))))
-                        } else Preview(vm)
+                        // Upright tablet: the picture as tall as its shape needs at the full width, but never more
+                        // than half the screen (a third while a page like Color needs the room).
+                        val need = w / vm.meta.aspect.coerceAtLeast(0.4f) + 8.dp
+                        PreviewSlot(Modifier.fillMaxWidth().height(need.coerceIn(h * 0.28f, h * (if (modes) 0.38f else 0.5f))))
                     }
-                    if (modes) Column(Modifier.fillMaxWidth().weight(1f).pane()) { body() }
-                    else if (shape == EditorLayout.TALL) {
+                    if (modes) Column(Modifier.fillMaxWidth().weight(1f).pageMotion(Edge.BOTTOM).pane()) { body() }
+                    else {
                         // Upright tablet: the media and the clip's tools side by side under the picture, the timeline below.
-                        Row(Modifier.fillMaxWidth().height((h * 0.24f).coerceIn(200.dp, 360.dp)), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            Box(Modifier.weight(1f).fillMaxHeight().pane()) { media(true) }
-                            ToolPanel(vm, soon, Modifier.weight(1f).fillMaxHeight().pane())
+                        // A tool's settings take the place of both, the timeline staying where it is.
+                        val rowH = (h * 0.24f).coerceIn(200.dp, 360.dp)
+                        Box(Modifier.fillMaxWidth().pageMotion(Edge.UNDER).dockRise(dock, rowH, maxOf(rowH, 340.dp)).clipToBounds()) {
+                            Row(Modifier.fillMaxWidth().height(rowH), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                Box(Modifier.weight(1f).fillMaxHeight().pane()) { media(true) }
+                                ToolPanel(vm, soon, Modifier.weight(1f).fillMaxHeight().pane())
+                            }
+                            DockPanel(vm, dock, Edge.BOTTOM, Modifier.align(Alignment.Center).widthIn(max = 720.dp).fillMaxSize()
+                                .graphicsLayer { translationY = (1f - dock.frac) * size.height })
                         }
-                        Column(Modifier.fillMaxWidth().weight(1f).pane()) { EditBody(vm, soon, tools = false) { timelineBounds = it } }
-                    } else {
-                        Column(Modifier.fillMaxWidth().weight(1f).pane()) { EditBody(vm, soon, tools = false) { timelineBounds = it } }
-                        AnimatedVisibility(vm.selection != Selection.NONE, enter = expandVertically(spring(0.8f, 500f)) + fadeIn(), exit = shrinkVertically(spring(0.9f, 600f)) + fadeOut()) {
-                            Box(Modifier.fillMaxWidth().pane()) { Tools(vm, soon) }
-                        }
+                        Column(Modifier.fillMaxWidth().weight(1f).pageMotion(Edge.UNDER).pane()) { EditBody(vm, soon, tools = false) { timelineBounds = it } }
                     }
                 }
                 EditorLayout.SIDE -> {
                     // A phone on its side, or any short window, as rounded panes on a darker ground so each part reads on
                     // its own. Left: the picture, then the playback bar and the timeline. Right: the media (under half)
-                    // and the clip's tools as a grid; an open page (Color, Sound, Stabilize, Cinema) takes the whole right.
+                    // and the clip's tools as a grid; an open page (Color, Sound, Stabilize, Cinema) or a tool's settings
+                    // take the whole right.
                     val panelW = (w * 0.42f).coerceIn(300.dp, 440.dp)
                     val hPx = with(LocalDensity.current) { h.toPx() }
+                    val edge = if (sideSwap) Edge.START else Edge.END
                     // The two sides stay whole and can trade places: picture and timeline on one, media and tools (or an
                     // open page) on the other. "Swap sides" in the tools panel switches them; it is remembered.
                     val pictureSide: @Composable RowScope.() -> Unit = {
@@ -413,7 +453,7 @@ fun EditorScreen(vm: EditorViewModel) {
                             // The picture alone in its pane: the top bar sits over the panel side instead, so the
                             // picture gets that height.
                             Box(Modifier.fillMaxWidth().weight(if (pages) 1f else 1f - sideShare).pane()) {
-                                Preview(vm, Modifier.fillMaxSize())
+                                PreviewSlot(Modifier.fillMaxSize())
                             }
                             if (!pages) {
                                 // Between picture and timeline: drag to share the height, double tap for half and half.
@@ -430,22 +470,25 @@ fun EditorScreen(vm: EditorViewModel) {
                             Box(Modifier.fillMaxWidth().pane()) { topBar() }
                             when {
                                 // An open page takes the whole right side, media included; closing it brings them back.
-                                vm.colorOpen -> ColorSidePanel(vm, Modifier.fillMaxWidth().weight(1f).pane())
-                                vm.soundClipId != null -> SoundBody(vm, soon, Modifier.fillMaxWidth().weight(1f).pane(), strip = false)
-                                pages -> Column(Modifier.fillMaxWidth().weight(1f).pane()) { body() }
-                                else -> {
-                                    Box(Modifier.fillMaxWidth().weight(0.45f).pane()) { media(true) }
-                                    ToolPanel(vm, soon, Modifier.fillMaxWidth().weight(0.55f).pane(), onSwap = { sideSwap = !sideSwap; layoutPrefs.edit().putBoolean("sideSwap", sideSwap).apply() })
+                                page == Page.COLOR -> ColorSidePanel(vm, Modifier.fillMaxWidth().weight(1f).pageMotion(edge).pane())
+                                page == Page.SOUND -> SoundBody(vm, soon, Modifier.fillMaxWidth().weight(1f).pageMotion(edge).pane(), strip = false)
+                                pages -> Column(Modifier.fillMaxWidth().weight(1f).pageMotion(edge).pane()) { body() }
+                                else -> Box(Modifier.fillMaxWidth().weight(1f).pageMotion(Edge.UNDER)) {
+                                    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                        Box(Modifier.fillMaxWidth().weight(0.45f).pane()) { media(true) }
+                                        ToolPanel(vm, soon, Modifier.fillMaxWidth().weight(0.55f).pane(), onSwap = { sideSwap = !sideSwap; layoutPrefs.edit().putBoolean("sideSwap", sideSwap).apply() })
+                                    }
+                                    DockPanel(vm, dock, edge, Modifier.fillMaxSize())
                                 }
                             }
                         }
                     }
-                    Row(Modifier.fillMaxSize().background(Ground).padding(5.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Row(Modifier.fillMaxSize().padding(5.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                         if (sideSwap) { panelSide(); pictureSide() } else { pictureSide(); panelSide() }
                     }
                 }
                 EditorLayout.MINI -> Column(Modifier.fillMaxSize()) {
-                    Preview(vm, Modifier.weight(1f).fillMaxWidth())
+                    PreviewSlot(Modifier.weight(1f).fillMaxWidth())
                     Transport(vm)
                     Text("Open the phone or make the window bigger to edit", color = Palette.TextDim, fontSize = 11.sp,
                         textAlign = androidx.compose.ui.text.style.TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(6.dp))
@@ -457,10 +500,19 @@ fun EditorScreen(vm: EditorViewModel) {
                     Column(Modifier.fillMaxSize()) {
                         Column(Modifier.fillMaxWidth().height(top)) {
                             topBar()
-                            Preview(vm, Modifier.weight(1f).fillMaxWidth())
+                            PreviewSlot(Modifier.weight(1f).fillMaxWidth())
                         }
                         Spacer(Modifier.height(gap))
-                        Column(Modifier.fillMaxWidth().weight(1f)) { body() }
+                        if (modes) Column(Modifier.fillMaxWidth().weight(1f).pageMotion(Edge.BOTTOM).background(Ground)) { body() }
+                        else if (w >= 560.dp) Row(Modifier.fillMaxWidth().weight(1f).pageMotion(Edge.UNDER)) {
+                            Column(Modifier.weight(1f).fillMaxHeight()) { body() }
+                            if (dock.kind != null) Box(Modifier.fillMaxHeight().dockWidth(dock, 0.dp, 330.dp).clipToBounds()) {
+                                DockPanel(vm, dock, Edge.END, Modifier.align(Alignment.CenterEnd).padding(5.dp).requiredWidth(320.dp).fillMaxHeight())
+                            }
+                        } else Column(Modifier.fillMaxWidth().weight(1f).pageMotion(Edge.UNDER)) {
+                            Column(Modifier.fillMaxWidth().weight(1f)) { body() }
+                            if (dock.kind != null) DockPanel(vm, dock, Edge.BOTTOM, Modifier.fillMaxWidth().dockHeight(dock, (h * 0.3f).coerceIn(220.dp, 300.dp)))
+                        }
                     }
                 }
                 // Nearly square (an open foldable): side by side would leave the picture small, so Color, Stabilize and
@@ -470,20 +522,29 @@ fun EditorScreen(vm: EditorViewModel) {
                 EditorLayout.STUDIO -> if (pages && w / h < 1.3f) Column(Modifier.fillMaxSize()) {
                     topBar()
                     // A third of the height for the picture, the rest for the page's controls.
-                    Preview(vm, Modifier.fillMaxWidth().height(h * 0.36f))
-                    body()
-                } else if (pages) Row(Modifier.fillMaxSize()) {
+                    PreviewSlot(Modifier.fillMaxWidth().height(h * 0.36f))
+                    Column(Modifier.fillMaxWidth().weight(1f).pageMotion(Edge.BOTTOM).background(Ground)) { body() }
+                } else if (pages) Row(Modifier.fillMaxSize().padding(5.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     // Color, Stabilize and Cinema bring their own timeline: picture left, the page beside it.
-                    Column(Modifier.weight(1f).fillMaxHeight()) {
+                    Column(Modifier.weight(1f).fillMaxHeight().pageMotion(Edge.FADE).pane()) {
                         topBar()
-                        Preview(vm, Modifier.weight(1f).fillMaxWidth())
+                        PreviewSlot(Modifier.weight(1f).fillMaxWidth())
                     }
-                    Box(Modifier.width(1.dp).fillMaxHeight().background(line))
-                    Column(Modifier.width((w * 0.42f).coerceIn(340.dp, 560.dp)).fillMaxHeight()) { body() }
+                    Column(Modifier.width((w * 0.42f).coerceIn(340.dp, 560.dp)).fillMaxHeight().pageMotion(Edge.END).pane()) { body() }
                 } else {
-                    Studio(vm, soon, w, h, if (timelineShare < 0f) fitShare(vm, h) else timelineShare, { timelineShare = it }, topBar, { media(true) }) { timelineBounds = it }
+                    // Narrower screens show the clip's tools over the timeline: room for them is made, and given back, gently.
+                    val strip = w < 1000.dp && vm.selection != Selection.NONE && vm.dock == null && !modes
+                    val fitted by animateFloatAsState(fitShare(vm, h, if (strip) 70 else 0), spring(0.9f, 420f), label = "fit")
+                    Studio(vm, soon, dock, w, h, if (timelineShare < 0f) fitted else timelineShare, { timelineShare = it }, topBar, { media(true) }) { timelineBounds = it }
                 }
             }
+            }
+            }
+        }
+        // The picture, drawn once over whichever layout is up, in the slot it leaves for it.
+        androidx.compose.runtime.CompositionLocalProvider(LocalPage provides vm.page) {
+            PreviewOnStage(stage, vm.page, vm.meta.aspect) { area -> PreviewArea(vm, Modifier.fillMaxSize(), area, bare = true) }
+        }
         }
         if (vm.colorOpen) ColorOverlays(vm)
         // While a resize bar is held: a line where it will go. The layout itself changes once, when it is let go, so the
@@ -495,14 +556,13 @@ fun EditorScreen(vm: EditorViewModel) {
             drawRoundRect(Palette.Accent, Offset(size.width / 2 - 26.dp.toPx(), y - 3.dp.toPx()), androidx.compose.ui.geometry.Size(52.dp.toPx(), 6.dp.toPx()),
                 androidx.compose.ui.geometry.CornerRadius(3.dp.toPx()))
         })
-        Panel { Box(Modifier.fillMaxSize()) { TransitionSheet(vm, Modifier.align(Alignment.BottomCenter)) } }
         SavedNote(vm, Modifier.align(Alignment.TopCenter))
-        if (vm.trimSession != null) TrimPage(vm)
-        if (vm.cropSession != null) CropPage(vm, soon)
-        if (vm.exportOpen) Panel { ExportScreen(vm) }
+        CopyPartsSheet(vm)
+        FullPage(vm.trimSession != null) { TrimPage(vm) }
+        FullPage(vm.cropSession != null) { CropPage(vm, soon) }
+        Panel { FullPage(vm.exportOpen) { ExportScreen(vm) } }
         Panel { CaptionSheet(vm) }
         CaptionEditDialog(vm)
-        Panel { TextPanel(vm) }
         Panel { Box(Modifier.fillMaxSize()) {
             ProjectSheet(settingsOpen, vm.meta, onClose = { settingsOpen = false }, onDone = {
                 settingsOpen = false
@@ -601,7 +661,7 @@ private fun screenCornerInset(): androidx.compose.ui.unit.Dp {
 /** The darker ground the panes sit on, and a pane: a rounded card a shade lighter, with a hairline edge. */
 private val Ground = Color(0xFF07080A)
 private val PaneShape = RoundedCornerShape(14.dp)
-private fun Modifier.pane(): Modifier = this.clip(PaneShape).background(Color(0xFF131419)).border(1.dp, Color(0xFF26282F), PaneShape)
+internal fun Modifier.pane(): Modifier = this.clip(PaneShape).background(Color(0xFF131419)).border(1.dp, Color(0xFF26282F), PaneShape)
 
 /**
  * A grip between two stacked panes: a pill that lights up while held, with a generous touch area. Dragging sets, live,
@@ -689,12 +749,12 @@ private object ResizeGhost { var y by mutableStateOf<Float?>(null) }
  * project doesn't leave a band of empty timeline and the picture gets the rest. Grows with each layer; dragging the bar
  * sets it by hand instead.
  */
-private fun fitShare(vm: EditorViewModel, h: androidx.compose.ui.unit.Dp): Float {
+private fun fitShare(vm: EditorViewModel, h: androidx.compose.ui.unit.Dp, strip: Int): Float {
     val compact = vm.timelineCompact
     val lanes = vm.tracks.sumOf { t -> (if (compact) (if (t.video) 41 else 33) else (if (t.video) 55 else 47)).toDouble() } * vm.laneScale
     val spare = if (compact) 41 else 55          // one empty lane to drop a new layer into
-    val chrome = 64 + 14 + (if (compact) 30 else 40) + 10 // toolbar, drag bar, ruler, breathing room
-    return ((chrome + spare + lanes.toFloat()) / h.value).coerceIn(0.25f, 0.62f)
+    val chrome = (if (compact) 64 else 110) + 14 + (if (compact) 30 else 40) + 10 // toolbar, drag bar, ruler, breathing room
+    return ((chrome + strip + spare + lanes.toFloat()) / h.value).coerceIn(0.25f, 0.62f)
 }
 
 private fun Modifier.resizeBar(hPx: Float, share: Float, lo: Float, hi: Float, onShare: (Float) -> Unit): Modifier = composed {
@@ -776,10 +836,7 @@ private fun playerInput(p: androidx.media3.common.Player): (Surface, Boolean) ->
     if (attached) p.setVideoSurface(s) else p.clearVideoSurface(s)
 }
 
-/**
- * Shows the still pictures [p] plays in [v]. The player hands pictures over as bitmaps (to an image output), not into
- * the video surface; each is copied (at most 4K on its long side, so the GPU can take it) and drawn into the view.
- */
+/** Tells [v] the shape of each video frame [p] is about to release to it. (Photos the view draws itself: see setPhoto.) */
 @OptIn(UnstableApi::class)
 private fun pictureOutput(p: androidx.media3.exoplayer.ExoPlayer, v: com.graden.editor.GradedVideoView) {
     // Each video frame's own shape, told to the view just before the frame is released to it (see frameAspect).
@@ -792,17 +849,6 @@ private fun pictureOutput(p: androidx.media3.exoplayer.ExoPlayer, v: com.graden.
             v.frameAspect = if (turned) h / (w * par) else w * par / h
         }
     }
-    p.setImageOutput(object : androidx.media3.exoplayer.image.ImageOutput {
-        override fun onImageAvailable(presentationTimeUs: Long, bitmap: android.graphics.Bitmap) {
-            val k = (3840f / maxOf(bitmap.width, bitmap.height)).coerceAtMost(1f)
-            val copy = runCatching {
-                if (k < 1f) android.graphics.Bitmap.createScaledBitmap(bitmap, (bitmap.width * k).toInt().coerceAtLeast(1), (bitmap.height * k).toInt().coerceAtLeast(1), true)
-                else bitmap.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
-            }.getOrNull() ?: return
-            v.drawPicture(copy)
-        }
-        override fun onDisabled() {}
-    })
 }
 
 private fun resizeFor(scaling: String) =
@@ -827,16 +873,27 @@ private val Soft = Color(0xFFC9CBD3)
 @Composable
 private fun HostBar(vm: EditorViewModel, soon: (String) -> Unit, onClose: () -> Unit, onSettings: () -> Unit) {
     com.graden.editor.RecomposeProbe.hit("HostBar")
-    Row(Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        BarIcon(Lucide.X, "Back to projects", onClick = onClose)
-        Spacer(Modifier.width(2.dp))
-        // The name opens the project's settings (name included).
-        Text(
-            vm.meta.name, color = Palette.Text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false).clip(RoundedCornerShape(8.dp)).clickable { onSettings() }.padding(horizontal = 6.dp, vertical = 4.dp),
-        )
-        // Takes no room from the name; it only pushes the buttons to the right when the name is short.
-        Spacer(Modifier.weight(0.001f))
+    BoxWithConstraints(Modifier.fillMaxWidth().height(44.dp).padding(start = 4.dp, end = 6.dp)) {
+    // The buttons draw together a little on a narrow bar, to leave room for the name.
+    val slot = ((maxWidth - 132.dp) / 6).coerceIn(32.dp, 38.dp)
+    val named = maxWidth - slot * 6 >= 129.dp
+    androidx.compose.runtime.CompositionLocalProvider(LocalBarSlot provides slot) {
+    Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+        // Back to the projects: the arrow with the app's mark and name, one key. (The project's own name is in the "i" panel.)
+        Row(
+            Modifier.height(38.dp).clip(RoundedCornerShape(12.dp)).clickable(onClick = onClose).padding(end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.padding(start = 3.dp).size(27.dp).raised(RoundedCornerShape(9.dp)), contentAlignment = Alignment.Center) {
+                Icon(Lucide.ChevronLeft, "Back to projects", tint = Palette.Text, modifier = Modifier.padding(end = 1.dp).size(15.dp))
+            }
+            Logo(22.dp, Modifier.padding(start = 9.dp))
+            if (named) InInter {
+                Text("Graden", color = Palette.Text, fontSize = 15.sp, lineHeight = 18.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.5).sp, maxLines = 1, softWrap = false,
+                    modifier = Modifier.padding(start = 6.dp))
+            }
+        }
+        Spacer(Modifier.weight(1f))
         BarIcon(Lucide.Magnet, if (vm.snapEnabled) "Snapping on" else "Snapping off", tint = if (vm.snapEnabled) Palette.Accent else Palette.TextDim) {
             vm.snapEnabled = !vm.snapEnabled
         }
@@ -849,11 +906,16 @@ private fun HostBar(vm: EditorViewModel, soon: (String) -> Unit, onClose: () -> 
             if (busy) Box(Modifier.align(Alignment.TopEnd).padding(7.dp).size(6.dp).clip(CircleShape).background(Palette.Accent))
         }
         BarIcon(Lucide.Captions, "Auto captions", tint = if (vm.captionRun != null) Palette.Accent else Palette.Text) { vm.pause(); vm.openCaptions(null) }
-        BarIcon(Lucide.Info, "Clip details", tint = if (vm.infoOpen) Palette.Accent else Palette.Text) { vm.infoOpen = !vm.infoOpen }
+        BarIcon(Lucide.Info, "Project and clip details", tint = if (vm.infoOpen) Palette.Accent else Palette.Text) { vm.infoOpen = !vm.infoOpen }
         SaveButton(vm)
         ExportMenu(vm)
     }
+    }
+    }
 }
+
+/** How wide a button of the top bar is. */
+private val LocalBarSlot = androidx.compose.runtime.compositionLocalOf { 38.dp }
 
 /**
  * Save. Everything is saved automatically, so this is reassurance as much as a command: the small
@@ -876,7 +938,7 @@ private fun SaveButton(vm: EditorViewModel) {
         delay(1800)
         done = false
     }
-    Box(Modifier.size(38.dp).clip(CircleShape).clickable { vm.saveManually() }, contentAlignment = Alignment.Center) {
+    Box(Modifier.size(LocalBarSlot.current, 38.dp).clip(CircleShape).clickable { vm.saveManually() }, contentAlignment = Alignment.Center) {
         Crossfade(done, label = "save") { saved ->
             Icon(
                 if (saved) Lucide.Check else Lucide.Save, if (saved) "Saved" else "Save",
@@ -895,37 +957,17 @@ private val SavedGreen = Color(0xFF4CC38A)
 
 @Composable
 private fun BarIcon(icon: ImageVector, label: String, tint: Color = Palette.Text, size: Int = 19, onClick: () -> Unit) {
-    Box(Modifier.size(38.dp).clip(CircleShape).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
+    Box(Modifier.size(LocalBarSlot.current, 38.dp).clip(CircleShape).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
         Icon(icon, label, tint = tint, modifier = Modifier.size(size.dp))
     }
 }
 
 @OptIn(UnstableApi::class)
 @Composable
-private fun Preview(vm: EditorViewModel, wide: Modifier? = null) {
+private fun PreviewArea(vm: EditorViewModel, area: Modifier, areaAspect: Float, full: Boolean = false, bare: Boolean = false) {
     com.graden.editor.RecomposeProbe.hit("Preview")
-    if (wide != null) {
-        // The wide layout gives the picture a fixed area; it takes that area's shape.
-        BoxWithConstraints(wide) {
-            PreviewArea(vm, Modifier.fillMaxSize(), maxWidth.value / maxHeight.value.coerceAtLeast(1f))
-        }
-        return
-    }
-    // The preview area is the full width and at most square. A wide canvas (16:9, 21:9…) fills the width and the
-    // area is just as tall as it needs, so wider shapes take less height. A square or tall canvas (1:1, 4:5, 9:16…)
-    // gets the square area and fits inside it, with the space beside it the editor's, not the picture's.
     val canvasAspect = vm.meta.aspect
-    // A square area, the canvas centred in it at its own shape: wide canvases with bars above and below, tall ones (reels)
-    // with bars at the sides, so a tall canvas gets the whole height. While grading the scopes and wheels need the room,
-    // so the area is wide there.
-    val areaAspect = if (vm.colorOpen || vm.stabOpen || vm.cinemaOpen || vm.soundClipId != null) maxOf(canvasAspect, 1.78f) else 1f
-    PreviewArea(vm, Modifier.fillMaxWidth().aspectRatio(areaAspect), areaAspect)
-}
-
-@Composable
-private fun PreviewArea(vm: EditorViewModel, area: Modifier, areaAspect: Float, full: Boolean = false) {
-    val canvasAspect = vm.meta.aspect
-    Box(area.background(Color(0xFF060709))) {
+    Box(if (bare) area else area.background(Color(0xFF060709))) {
     Box(
         Modifier.align(Alignment.Center).padding(if (full || canvasAspect >= areaAspect - 0.01f) 0.dp else 4.dp)
             .aspectRatio(canvasAspect, matchHeightConstraintsFirst = canvasAspect < areaAspect)
@@ -972,7 +1014,8 @@ private fun PreviewArea(vm: EditorViewModel, area: Modifier, areaAspect: Float, 
                 .graphicsLayer {
                     // The scrub frame stands in for the clip on top, so it sits where that clip has been placed.
                     val tf = vm.scrubTf
-                    alpha = if (vm.showProxy) 1f else 0f
+                    // And as see-through as its keyframes have it there.
+                    alpha = if (vm.showProxy) (vm.scrubClip?.let { c -> if (c.keys.isEmpty()) c.opacity else c.opacityAt(vm.playheadUs - c.startUs) } ?: 1f).coerceAtLeast(0.004f) else 0f
                     val sc = vm.scrubClip?.let(vm::centreScaleOf) ?: 1f
                     scaleX = sc * tf.scale * (if (tf.flipH) -1f else 1f)
                     scaleY = sc * tf.scale * (if (tf.flipV) -1f else 1f)
@@ -1006,7 +1049,7 @@ private fun PreviewArea(vm: EditorViewModel, area: Modifier, areaAspect: Float, 
         val scopeKey by remember { derivedStateOf { vm.scopeKey() } }
         SideEffect { GradeGl.scopeTag = scopeKey }
         // Touching the canvas: select, move, resize, turn and crop pictures. Not while grading.
-        if (!full && !vm.colorOpen && !vm.stabOpen && !vm.cinemaOpen) CanvasOverlay(vm)
+        if (!full && !vm.colorOpen && !vm.stabOpen && !vm.cinemaOpen && vm.soundClipId == null) CanvasOverlay(vm)
     }
         // Details of the picture on screen: opened from the "i" in the top bar; nothing sits on the canvas otherwise.
         val infoOpen = vm.infoOpen
@@ -1021,6 +1064,29 @@ private fun PreviewArea(vm: EditorViewModel, area: Modifier, areaAspect: Float, 
                         .border(1.dp, Palette.Line, RoundedCornerShape(12.dp)).clickable { vm.infoOpen = false }.padding(horizontal = 12.dp, vertical = 9.dp),
                     verticalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
+                    // The project: its name, renamed here at any time.
+                    var renaming by remember { mutableStateOf(false) }
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Color(0x14FFFFFF)).clickable { renaming = true }.padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("PROJECT", color = Palette.TextDim, fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.6.sp)
+                            Text(vm.meta.name, color = Palette.Text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                        Icon(Lucide.Pencil, "Rename", tint = Palette.Accent, modifier = Modifier.size(14.dp))
+                    }
+                    if (renaming) {
+                        var name by remember { mutableStateOf(vm.meta.name) }
+                        androidx.compose.material3.AlertDialog(
+                            onDismissRequest = { renaming = false },
+                            confirmButton = { androidx.compose.material3.TextButton({ if (name.isNotBlank()) vm.renameProject(name.trim()); renaming = false }) { Text("Rename") } },
+                            dismissButton = { androidx.compose.material3.TextButton({ renaming = false }) { Text("Cancel") } },
+                            title = { Text("Project name") },
+                            text = { androidx.compose.material3.OutlinedTextField(name, { name = it.take(60) }, singleLine = true) },
+                        )
+                    }
+                    Text("ON SCREEN", color = Palette.TextDim, fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.6.sp, modifier = Modifier.padding(top = 4.dp))
                     val a = vm.currentAsset
                     if (a == null) Text("Nothing under the playhead", color = Palette.TextDim, fontSize = 12.sp)
                     else {
@@ -1072,6 +1138,11 @@ private fun PreviewArea(vm: EditorViewModel, area: Modifier, areaAspect: Float, 
                 .clickable { vm.infoOpen = false; vm.fullscreen = true },
             contentAlignment = Alignment.Center,
         ) { Icon(Lucide.Maximize, "Full screen", tint = Color.White, modifier = Modifier.size(16.dp)) }
+        // Something failed drawing the preview on this phone: said small and plainly, for a screenshot to the developer.
+        com.graden.editor.GradeGl.problem?.let { p ->
+            Text("Preview problem — $p", color = Color(0xFFFFB4A8), fontSize = 10.sp, lineHeight = 13.sp, maxLines = 3,
+                modifier = Modifier.align(Alignment.TopStart).padding(6.dp).clip(RoundedCornerShape(6.dp)).background(Color(0xCC000000)).padding(horizontal = 6.dp, vertical = 3.dp))
+        }
         if (vm.colorOpen && vm.wipe >= 0f) WipeLine(vm)
         if (vm.colorOpen && vm.secondaryOverlay) SecondaryOverlay(vm)
         if (vm.cinemaOpen) { CinemaOverlay(vm); CinemaPeek(vm) }
@@ -1206,6 +1277,18 @@ private fun TextLayer(vm: EditorViewModel, t: com.graden.editor.Track) {
     }
 }
 
+
+/** The most a clip is scaled up on screen: its own scale, or the largest of its keyframes. */
+private fun zoomOf(c: com.graden.editor.Clip?, centre: Float): Float {
+    c ?: return 1f
+    val s = if (c.keys.isEmpty()) c.tf.scale else c.keys.maxOf { it.scale }
+    return kotlin.math.abs(s * centre)
+}
+
+/** How much of the canvas width a picture of [aspect] fills before it is scaled, fit or fill. */
+private fun shownFracOf(aspect: Float, canvasAspect: Float, fill: Boolean): Float =
+    if ((aspect > canvasAspect) == fill) aspect / canvasAspect else 1f
+
 @Composable
 private fun LaneLayers(vm: EditorViewModel, t: com.graden.editor.Track) {
         val lp = vm.layer(t.id)
@@ -1233,12 +1316,16 @@ private fun LaneLayers(vm: EditorViewModel, t: com.graden.editor.Track) {
                 val cropShown = tf.cropped
                 AndroidView(
                     modifier = Modifier.fillMaxSize().zIndex(fx?.z?.get(k) ?: 0f).graphicsLayer {
+                        // A blended picture mixes with the lanes under it as it is drawn: no buffer of its own in between.
+                        if ((shownClip?.blend ?: 0) != com.graden.editor.Blend.NORMAL) compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.ModulateAlpha
                         // The transition's progress is read here, in the layer, so it moves every frame without
                         // recomposing the preview.
                         val look = if (looking) vm.laneFx(t)?.looks?.get(k) else null
                         // Hidden players keep a trace of opacity: a fully transparent view is not drawn at all, and a
                         // video surface that is not drawn stops taking frames, which stalls its decoder.
-                        // Placed by hand (tf), then any transition or animation on top of that.
+                        // Placed by hand (tf, or its keyframes at the playhead), then any transition or animation on top of that.
+                        val tf = shownClip?.let { c -> if (c.keys.isEmpty()) c.tf else c.tfAt(vm.playheadUs - c.startUs) } ?: tf
+                        val opacity = shownClip?.let { c -> if (c.keys.isEmpty()) c.opacity else c.opacityAt(vm.playheadUs - c.startUs) } ?: 1f
                         val s = centreK * tf.scale
                         val mx = if (tf.flipH) -1f else 1f
                         val my = if (tf.flipV) -1f else 1f
@@ -1255,7 +1342,11 @@ private fun LaneLayers(vm: EditorViewModel, t: com.graden.editor.Track) {
                             // Which player is on screen is read here, in the layer: a cut moves layers, it does not recompose.
                             val activeHere = vm.layerActive[t.id] == k
                             val visible = (shown && noFx && activeHere) || (looking && activeHere)
-                            alpha = if (visible) 1f else 0.004f
+                            // At rest the original's frame covers this one; a blended or see-through picture under it would be
+                            // mixed in twice, so it steps aside while that frame is up.
+                            val restCovers = vm.restReady[t.id] != null && here?.id != null && here?.id == shownClip?.id &&
+                                ((shownClip?.blend ?: 0) != com.graden.editor.Blend.NORMAL || opacity < 0.999f)
+                            alpha = if (visible && !restCovers) opacity.coerceAtLeast(0.004f) else 0.004f
                             // A hidden player's picture is shrunk to a few pixels as well: it keeps taking frames (so
                             // it is ready the instant a cut shows it), but the GPU no longer composites a full-size
                             // invisible video layer for it every frame.
@@ -1265,7 +1356,7 @@ private fun LaneLayers(vm: EditorViewModel, t: com.graden.editor.Track) {
                             }
                         }
                         else {
-                            alpha = look.alpha.coerceIn(0.004f, 1f)
+                            alpha = (look.alpha * opacity).coerceIn(0.004f, 1f)
                             translationX += look.tx * size.width
                             translationY += look.ty * size.height
                             scaleX = look.sx * s * mx
@@ -1283,6 +1374,11 @@ private fun LaneLayers(vm: EditorViewModel, t: com.graden.editor.Track) {
                     },
                     update = {
                         it.setLook(vm.gradeFor(shownClip), pictureAspect, vm.meta.scaling == "Fill", vm.cmFor(shownClip, native = false), vm.layersFor(shownClip))
+                        // A photo is drawn from its own file, whatever the player is up to.
+                        it.setPhoto(asset?.takeIf { a -> a.isImage }?.uri)
+                        it.setBlend(shownClip?.blend ?: com.graden.editor.Blend.NORMAL)
+                        // Playback runs from the proxy: as much detail as it has.
+                        it.setDetail(zoomOf(shownClip, centreK), vm.proxyWidthOf(shownClip), shownFracOf(pictureAspect, (vm.meta.width.toFloat() / vm.meta.height.coerceAtLeast(1)), vm.meta.scaling == "Fill"))
                         // Playing: the exact frame on screen, from the player's record of what it released with that stamp.
                         val clipNow = shownClip
                         it.setStab(vm.stabFor(clipNow)) { ns -> lp.frameForStamp(k, ns) ?: vm.stabStillUs(clipNow) }
@@ -1298,6 +1394,8 @@ private fun LaneLayers(vm: EditorViewModel, t: com.graden.editor.Track) {
             val restAspect = restAsset?.let { it.width.toFloat() / it.height.coerceAtLeast(1) } ?: (16f / 9f)
             AndroidView(
                 modifier = Modifier.fillMaxSize().zIndex(2f).graphicsLayer {
+                    if ((here?.blend ?: 0) != com.graden.editor.Blend.NORMAL) compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.ModulateAlpha
+                    val restTf = here?.let { c -> if (c.keys.isEmpty()) c.tf else c.tfAt(vm.playheadUs - c.startUs) } ?: restTf
                     val s = centre * restTf.scale
                     scaleX = s * (if (restTf.flipH) -1f else 1f)
                     scaleY = s * (if (restTf.flipV) -1f else 1f)
@@ -1308,7 +1406,7 @@ private fun LaneLayers(vm: EditorViewModel, t: com.graden.editor.Track) {
                         clip = true
                         shape = CropShape(restAspect, vm.meta.scaling == "Fill", restTf)
                     }
-                    alpha = if (restOn) 1f else 0.004f
+                    alpha = if (restOn) (here?.let { c -> if (c.keys.isEmpty()) c.opacity else c.opacityAt(vm.playheadUs - c.startUs) } ?: 1f).coerceAtLeast(0.004f) else 0.004f
                     if (!restOn) {
                         scaleX = HIDDEN_SCALE
                         scaleY = HIDDEN_SCALE
@@ -1317,6 +1415,9 @@ private fun LaneLayers(vm: EditorViewModel, t: com.graden.editor.Track) {
                 factory = { ctx -> GradedVideoView(ctx, "R${t.id}") },
                 update = {
                     it.setLook(vm.gradeFor(here), restAspect, vm.meta.scaling == "Fill", vm.cmFor(here, native = true), vm.layersFor(here))
+                    it.setBlend(here?.blend ?: com.graden.editor.Blend.NORMAL)
+                    // At rest the original's own frame: its full resolution is there to show.
+                    it.setDetail(zoomOf(here, centre), restAsset?.width ?: 0, shownFracOf(restAspect, (vm.meta.width.toFloat() / vm.meta.height.coerceAtLeast(1)), vm.meta.scaling == "Fill"))
                     it.setStab(vm.stabFor(here)) { _ -> vm.stabStillUs(here) }
                     it.cinema = vm.cinemaFor(here)
                 },
@@ -1398,15 +1499,6 @@ private fun Transport(vm: EditorViewModel) {
 
 
 /**
- * Sizes for the transport deck, as fractions of the screen width rather than fixed dp: the deck keeps the same proportions
- * on every phone, smaller on narrow screens and larger on wide ones, and ignores the system font size.
- */
-private class DeckUnit(val u: androidx.compose.ui.unit.Dp, private val density: Density) {
-    fun dp(v: Float) = u * v
-    fun sp(v: Float) = with(density) { (u * v).toPx().toSp() / fontScale }
-}
-
-/**
  * The transport, as two decks so nothing ever crowds or moves:
  *  - an info line: the playhead's timecode and the project's length on the left; on the right what the preview is showing
  *    (native, edit proxy, scrub proxy) and, while playing, the live frame rate;
@@ -1415,10 +1507,11 @@ private class DeckUnit(val u: androidx.compose.ui.unit.Dp, private val density: 
 @Composable
 private fun TransportRow(vm: EditorViewModel, deck: Boolean = true) {
     com.graden.editor.RecomposeProbe.hit("TransportRow")
-    BoxWithConstraints(Modifier.fillMaxWidth().background(Color(0xFF111217))) {
+    BoxWithConstraints(Modifier.fillMaxWidth().background(Ground).padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 10.dp)) {
         // Capped, so on a tablet or open foldable the deck stays phone-sized instead of growing with the width.
         val k = DeckUnit(maxWidth.coerceAtMost(440.dp) / 400f, LocalDensity.current)
-        Column(Modifier.fillMaxWidth()) {
+        // The transport is one raised panel: timecode and status on top, the deck under it.
+        Column(Modifier.fillMaxWidth().panel(RoundedCornerShape(k.dp(20f))).padding(top = k.dp(4f), bottom = k.dp(2f))) {
             Row(
                 Modifier.fillMaxWidth().height(k.dp(26f)).padding(horizontal = k.dp(14f)),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1436,30 +1529,22 @@ private fun TransportRow(vm: EditorViewModel, deck: Boolean = true) {
                 Spacer(Modifier.width(k.dp(6f)))
                 ProxyToggle(vm, k)
             }
-            if (deck) Box(Modifier.fillMaxWidth().height(k.dp(56f)).padding(horizontal = k.dp(10f))) {
-                Row(Modifier.align(Alignment.Center), horizontalArrangement = Arrangement.spacedBy(k.dp(10f)), verticalAlignment = Alignment.CenterVertically) {
-                    DeckButton(Lucide.PrevCut, "Previous cut", k) { vm.jumpClip(-1) }
-                    DeckButton(Lucide.FrameBack, "Back one frame", k) { vm.stepFrames(-1) }
-                    // Play is the one button used constantly, so it is the one that stands out.
-                    Box(
-                        Modifier.size(k.dp(46f)).shadow(k.dp(6f), CircleShape, ambientColor = Palette.Accent, spotColor = Palette.Accent).clip(CircleShape)
-                            .background(Brush.verticalGradient(listOf(Color(0xFFF59A45), Palette.Accent))).clickable { vm.togglePlay() },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            if (vm.isPlaying) Lucide.Pause else Lucide.Play, if (vm.isPlaying) "Pause" else "Play", tint = Color(0xFF15161C),
-                            modifier = Modifier.padding(start = if (vm.isPlaying) 0.dp else k.dp(2f)).size(k.dp(20f)),
-                        )
-                    }
-                    DeckButton(Lucide.FrameForward, "Forward one frame", k) { vm.stepFrames(1) }
-                    DeckButton(Lucide.NextCut, "Next cut", k) { vm.jumpClip(1) }
-                }
-                Row(Modifier.align(Alignment.CenterEnd), verticalAlignment = Alignment.CenterVertically) {
+            if (deck) Row(
+                // The whole width is used: playback spread evenly, undo and redo together at the right end.
+                Modifier.fillMaxWidth().wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = k.dp(470f)).fillMaxWidth().height(k.dp(64f)).padding(horizontal = k.dp(10f)),
+                horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically,
+            ) {
+                DeckButton(Lucide.PrevCut, "Previous cut", k) { vm.jumpClip(-1) }
+                DeckButton(Lucide.FrameBack, "Back one frame", k) { vm.stepFrames(-1) }
+                PlayKey(vm.isPlaying, k.dp(52f)) { vm.togglePlay() }
+                DeckButton(Lucide.FrameForward, "Forward one frame", k) { vm.stepFrames(1) }
+                DeckButton(Lucide.NextCut, "Next cut", k) { vm.jumpClip(1) }
+                // Undo and redo together, in one raised group, as in every other layout.
+                Row(Modifier.raised(RoundedCornerShape(k.dp(13f))).padding(k.dp(2f)), verticalAlignment = Alignment.CenterVertically) {
                     DeckButton(Lucide.Undo, "Undo", k, enabled = vm.canUndo, filled = false) { vm.undo() }
                     DeckButton(Lucide.Redo, "Redo", k, enabled = vm.canRedo, filled = false) { vm.redo() }
                 }
             }
-            Box(Modifier.fillMaxWidth().height(1.dp).background(Palette.Line))
         }
     }
 }
@@ -1476,7 +1561,7 @@ private enum class PlayerSpot { CENTER, LEFT, RIGHT, FULL }
  */
 @Composable
 private fun Studio(
-    vm: EditorViewModel, soon: (String) -> Unit, w: androidx.compose.ui.unit.Dp, h: androidx.compose.ui.unit.Dp,
+    vm: EditorViewModel, soon: (String) -> Unit, dock: DockState, w: androidx.compose.ui.unit.Dp, h: androidx.compose.ui.unit.Dp,
     share: Float, onShare: (Float) -> Unit, topBar: @Composable () -> Unit, media: @Composable () -> Unit, onTimelineBounds: (Rect) -> Unit,
 ) {
     val ctx = LocalContext.current
@@ -1493,11 +1578,10 @@ private fun Studio(
     val mediaW = (w * 0.25f).coerceIn(230.dp, 360.dp)
     val sideW = (w * 0.2f).coerceIn(220.dp, 300.dp)
     // Color open: its panel takes the side (on a narrower screen, the media's place), wide enough for the wheels.
-    val grading = vm.colorOpen
+    val grading = LocalPage.current == Page.COLOR
     // Sound opens in the same place as Color: the panel, with the picture and the editor's timeline still in view.
-    val sounding = !grading && vm.soundClipId != null
+    val sounding = LocalPage.current == Page.SOUND
     val page: @Composable (Modifier) -> Unit = { m -> if (grading) ColorSidePanel(vm, m) else SoundBody(vm, soon, m, strip = false) }
-    val colorW = (w * (if (roomy) 0.28f else 0.44f)).coerceIn(330.dp, 440.dp)
     val hPx = with(LocalDensity.current) { h.toPx() }
     var menu by remember { mutableStateOf(false) }
     // While grading the wheels need the height: the timeline keeps a smaller share unless dragged bigger then.
@@ -1506,16 +1590,29 @@ private fun Studio(
     val onShare: (Float) -> Unit = if (grading || sounding) ({ gradeShare = it }) else onShare
     // Panes stand apart by the gaps between them now, not by lines.
     val vline: @Composable () -> Unit = {}
+    // A tool's settings open over the tools (on a narrower screen, over the media), that column growing to fit them; the
+    // picture gives up the difference and the timeline stays whole.
+    val dockW = (w * 0.3f).coerceIn(340.dp, 420.dp)
+    @Composable fun column(base: androidx.compose.ui.unit.Dp, docks: Boolean, left: Boolean, inside: @Composable (Modifier) -> Unit) {
+        if (!docks) { inside(Modifier.width(base).fillMaxHeight().pageMotion(Edge.UNDER).pane()); return }
+        Box(Modifier.fillMaxHeight().pageMotion(Edge.UNDER).dockWidth(dock, base, dockW).clipToBounds()) {
+            inside(Modifier.align(if (left) Alignment.CenterStart else Alignment.CenterEnd).requiredWidth(base).fillMaxHeight().pane())
+            DockPanel(vm, dock, if (left) Edge.START else Edge.END,
+                Modifier.align(if (left) Alignment.CenterStart else Alignment.CenterEnd).requiredWidth(maxOf(base, dockW)).fillMaxHeight())
+        }
+    }
+    val toolsLeft = spot == PlayerSpot.CENTER && swapped
     val inspector: @Composable () -> Unit = {
-        if (grading || sounding) page(Modifier.width(colorW).fillMaxHeight().pane()) else ToolPanel(vm, soon, Modifier.width(sideW).fillMaxHeight().pane(), onSwap = { swapped = !swapped; prefs.edit().putBoolean("swapped", swapped).apply() })
+        column(sideW, docks = true, left = toolsLeft) { m ->
+            ToolPanel(vm, soon, m, onSwap = { swapped = !swapped; prefs.edit().putBoolean("swapped", swapped).apply() })
+        }
     }
-    // On a narrower screen the media column makes way for Color while grading.
-    val side: @Composable () -> Unit = {
-        if ((grading || sounding) && !roomy) page(Modifier.width(colorW).fillMaxHeight().pane()) else Box(Modifier.width(mediaW).fillMaxHeight().pane()) { media() }
-    }
-    val player: @Composable (Modifier) -> Unit = { m -> Preview(vm, m.pane()) }
+    val mediaLeft = spot != PlayerSpot.LEFT
+    val side: @Composable () -> Unit = { column(mediaW, docks = !roomy, left = mediaLeft) { m -> Box(m) { media() } } }
+    val player: @Composable (Modifier) -> Unit = { m -> Box(m.then(if (grading || sounding) Modifier.pageMotion(Edge.FADE) else Modifier).pane()) { PreviewSlot(Modifier.fillMaxSize()) } }
     val bottom: @Composable ColumnScope.() -> Unit = {
-        Toolbar(vm, soon, tools = !roomy)
+        // The strip of tools makes way while one of them is docked, so the timeline keeps its height.
+        Toolbar(vm, soon, tools = !roomy && vm.dock == null)
         Box(
             Modifier.fillMaxWidth().height(14.dp).background(Color(0xFF0E0F13))
                 .resizeBar(hPx, share, 0.25f, 0.62f, onShare),
@@ -1528,61 +1625,44 @@ private fun Studio(
             Box(Modifier.weight(1f)) { topBar() }
             Box {
                 Row(
-                    Modifier.padding(end = 10.dp).clip(RoundedCornerShape(10.dp)).background(Color(0xFF1C1D24)).clickable { menu = true }
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    Modifier.padding(end = 10.dp).height(36.dp).raised(RoundedCornerShape(12.dp)).clickable { menu = true }.padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(Lucide.SplitView, null, tint = Palette.Text, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Layout", color = Palette.Text, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                 }
-                androidx.compose.material3.DropdownMenu(menu, { menu = false }, containerColor = Color(0xFF1C1D24)) {
-                    val options = if (tall) listOf(PlayerSpot.RIGHT to "Player on the right", PlayerSpot.LEFT to "Player on the left")
-                    else listOf(PlayerSpot.CENTER to "Player in the middle", PlayerSpot.LEFT to "Player on the left",
+                KPopover(menu, { menu = false }, width = 250.dp) {
+                    val options = listOf(PlayerSpot.CENTER to "Player in the middle", PlayerSpot.LEFT to "Player on the left",
                         PlayerSpot.RIGHT to "Player on the right", PlayerSpot.FULL to "Player across the top")
-                    for ((p, label) in options) androidx.compose.material3.DropdownMenuItem(
-                        { Text(label, color = if (p == spot) Palette.Accent else Palette.Text, fontSize = 14.sp) },
-                        { place(p); menu = false },
-                        trailingIcon = { if (p == spot) Icon(Lucide.Check, null, tint = Palette.Accent, modifier = Modifier.size(16.dp)) },
-                    )
-                    if (roomy) androidx.compose.material3.DropdownMenuItem(
-                        { Text(if (swapped) "Media left, tools right" else "Tools left, media right", color = Palette.Text, fontSize = 14.sp) },
-                        { swapped = !swapped; prefs.edit().putBoolean("swapped", swapped).apply(); menu = false },
-                        leadingIcon = { Icon(Lucide.ArrowUpDown, null, tint = Palette.TextDim, modifier = Modifier.size(16.dp)) },
-                    )
+                    Column(Modifier.padding(6.dp)) {
+                        @Composable fun line(label: String, on: Boolean, icon: ImageVector?, f: () -> Unit) = Row(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(if (on) Kit.AccentSoft else Color.Transparent).clickable(onClick = f).padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(label, color = if (on) Palette.Accent else Palette.Text, fontSize = 14.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal, modifier = Modifier.weight(1f))
+                            if (on) Icon(Lucide.Check, null, tint = Palette.Accent, modifier = Modifier.size(16.dp)) else if (icon != null) Icon(icon, null, tint = Palette.TextDim, modifier = Modifier.size(16.dp))
+                        }
+                        for ((p, label) in options) line(label, p == spot, null) { place(p); menu = false }
+                        if (roomy) line(if (swapped) "Media left, tools right" else "Tools left, media right", false, Lucide.ArrowUpDown) {
+                            swapped = !swapped; prefs.edit().putBoolean("swapped", swapped).apply(); menu = false
+                        }
+                    }
                 }
             }
         }
-        if (tall) {
-            // A reel: the player the full height at one side, at its own shape; everything else beside it.
-            val pw = (h * vm.meta.aspect.coerceAtLeast(0.3f) + 8.dp).coerceAtMost(w * 0.42f)
-            val rest: @Composable RowScope.() -> Unit = {
-                Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Row(Modifier.fillMaxWidth().weight(1f - share), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        if (roomy && swapped) { inspector(); vline() }
-                        if ((grading || sounding) && !roomy) page(Modifier.weight(1f).fillMaxHeight().pane())
-                        else Box(Modifier.weight(1f).fillMaxHeight().pane()) { media() }
-                        if (roomy && !swapped) { vline(); inspector() }
-                    }
-                    Column(Modifier.fillMaxWidth().weight(share).pane()) { bottom() }
-                }
-            }
-            Row(Modifier.fillMaxSize().background(Ground).padding(5.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                if (spot == PlayerSpot.LEFT) { player(Modifier.width(pw).fillMaxHeight()); vline(); rest() }
-                else { rest(); vline(); player(Modifier.width(pw).fillMaxHeight()) }
-            }
-        } else if (grading || sounding) {
+        if (grading || sounding) {
             // Color or Sound open: the page takes a whole side, top to bottom, so the wheels, scopes and waveform get the
             // height; the picture and the timeline share the other side, the timeline only under the picture.
             val pageW = (w * 0.42f).coerceIn(380.dp, 640.dp)
-            val pageSide: @Composable () -> Unit = { page(Modifier.width(pageW).fillMaxHeight().pane()) }
-            Row(Modifier.fillMaxSize().background(Ground).padding(5.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            val pageSide: @Composable () -> Unit = { page(Modifier.width(pageW).fillMaxHeight().pageMotion(if (swapped) Edge.START else Edge.END).pane()) }
+            Row(Modifier.fillMaxSize().padding(5.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 if (swapped) pageSide()
                 Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     player(Modifier.fillMaxWidth().weight(1f - share))
                     // The page replaces the tools, so the timeline side has only a compact playback bar above it: it fits
                     // however narrow this side is (an open book foldable leaves about 400 units).
-                    Column(Modifier.fillMaxWidth().weight(share).pane()) {
+                    Column(Modifier.fillMaxWidth().weight(share).pageMotion(Edge.FADE).pane()) {
                         Toolbar(vm, soon, tools = false, compact = true)
                         Box(
                             Modifier.fillMaxWidth().height(14.dp).resizeBar(hPx, share, 0.25f, 0.62f, onShare),
@@ -1593,7 +1673,7 @@ private fun Studio(
                 }
                 if (!swapped) pageSide()
             }
-        } else Column(Modifier.fillMaxSize().background(Ground).padding(5.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        } else Column(Modifier.fillMaxSize().padding(5.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Row(Modifier.fillMaxWidth().weight(1f - share), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 // The two panels in their chosen order (media first, or tools first when swapped).
                 val first: @Composable () -> Unit = if (swapped && roomy) inspector else side
@@ -1616,11 +1696,13 @@ private fun Studio(
                     }
                     PlayerSpot.FULL -> {
                         player(Modifier.weight(1f).fillMaxHeight())
-                        if (grading || sounding) { vline(); page(Modifier.width(colorW).fillMaxHeight().pane()) }
+                        if (dock.kind != null) Box(Modifier.fillMaxHeight().dockWidth(dock, 0.dp, dockW).clipToBounds()) {
+                            DockPanel(vm, dock, Edge.END, Modifier.align(Alignment.CenterEnd).requiredWidth(dockW).fillMaxHeight())
+                        }
                     }
                 }
             }
-            Column(Modifier.fillMaxWidth().weight(share).pane()) { bottom() }
+            Column(Modifier.fillMaxWidth().weight(share).pageMotion(Edge.UNDER).pane()) { bottom() }
         }
     }
 }
@@ -1637,7 +1719,7 @@ private fun ToolPanel(vm: EditorViewModel, soon: (String) -> Unit, modifier: Mod
             Text("Tools", color = Palette.Text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
             onSwap?.let { swap ->
                 Row(
-                    Modifier.clip(RoundedCornerShape(10.dp)).background(Color(0xFF1C1D24)).clickable(onClick = swap).padding(horizontal = 9.dp, vertical = 5.dp),
+                    Modifier.raised(RoundedCornerShape(10.dp)).clickable(onClick = swap).padding(horizontal = 9.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(Lucide.SplitView, null, tint = Palette.TextDim, modifier = Modifier.size(13.dp))
@@ -1664,55 +1746,68 @@ private fun ToolPanel(vm: EditorViewModel, soon: (String) -> Unit, modifier: Mod
  */
 @Composable
 private fun Toolbar(vm: EditorViewModel, soon: (String) -> Unit, tools: Boolean, compact: Boolean = false) {
-    val k = DeckUnit(1.dp, LocalDensity.current)
-    Column(Modifier.fillMaxWidth().background(Color(0xFF111217))) {
+    Column(Modifier.fillMaxWidth().background(Ground)) {
         // No side panel: the clip's tools get their own strip, the full width, as on a phone.
         if (tools && vm.selection != Selection.NONE) Tools(vm, soon)
-        Box(Modifier.fillMaxWidth().height(1.dp).background(Palette.Line))
-        Row(Modifier.fillMaxWidth().height(if (compact) 44.dp else 58.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                PlayheadText(vm, Palette.Accent, k)
-                // The total only where there is room: in the compact bar it would run under the playback buttons.
-                if (!compact) Text("  /  " + vm.tc(vm.totalUs), color = Palette.TextDim.copy(alpha = 0.75f), fontSize = 11.sp, fontFamily = Mono, maxLines = 1, softWrap = false)
+        // Every playback button is always there, at any width: the controls scale to the room the bar has, and the
+        // status pills (HDR, source, proxy) only come in where there is room to spare beside them.
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 8.dp)) {
+            val barW = maxWidth
+            val roomy = barW >= 700.dp
+            // A very narrow bar (beside Color or Sound on an open foldable): the keys alone on their row, undo and redo
+            // beside the time, and everything at the size that fits.
+            val slim = barW < 320.dp
+            val k = DeckUnit(if (slim) (barW / 278f).coerceAtMost(0.96.dp) else if (compact) 0.84.dp else if (barW < 520.dp) 0.9.dp else 1.dp, LocalDensity.current)
+            @Composable fun status() {
+                HdrToggle(vm, k.sp(10.5f), k.dp(8f), k.dp(3f))
+                Spacer(Modifier.width(k.dp(6f)))
+                SourceTag(vm, k, short = barW < 900.dp)
+                Spacer(Modifier.width(k.dp(6f)))
+                ProxyToggle(vm, k)
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (!compact) DeckButton(Lucide.PrevCut, "Previous cut", k) { vm.jumpClip(-1) }
-                DeckButton(Lucide.FrameBack, "Back one frame", k) { vm.stepFrames(-1) }
-                Box(
-                    Modifier.size(if (compact) 36.dp else 46.dp).clip(CircleShape).background(Brush.verticalGradient(listOf(Color(0xFFF59A45), Palette.Accent))).clickable { vm.togglePlay() },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(if (vm.isPlaying) Lucide.Pause else Lucide.Play, if (vm.isPlaying) "Pause" else "Play", tint = Color(0xFF15161C),
-                        modifier = Modifier.padding(start = if (vm.isPlaying) 0.dp else 2.dp).size(20.dp))
+            @Composable fun playback() {
+                Row(horizontalArrangement = Arrangement.spacedBy(k.dp(7f)), verticalAlignment = Alignment.CenterVertically) {
+                    DeckButton(Lucide.PrevCut, "Previous cut", k) { vm.jumpClip(-1) }
+                    DeckButton(Lucide.FrameBack, "Back one frame", k) { vm.stepFrames(-1) }
+                    PlayKey(vm.isPlaying, k.dp(48f)) { vm.togglePlay() }
+                    DeckButton(Lucide.FrameForward, "Forward one frame", k) { vm.stepFrames(1) }
+                    DeckButton(Lucide.NextCut, "Next cut", k) { vm.jumpClip(1) }
                 }
-                DeckButton(Lucide.FrameForward, "Forward one frame", k) { vm.stepFrames(1) }
-                if (!compact) DeckButton(Lucide.NextCut, "Next cut", k) { vm.jumpClip(1) }
             }
-            Row(Modifier.weight(1f), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
-                if (!compact) {
-                    HdrToggle(vm)
-                    Spacer(Modifier.width(6.dp))
-                    SourceTag(vm, k)
-                    Spacer(Modifier.width(6.dp))
-                    ProxyToggle(vm, k)
-                    Spacer(Modifier.width(6.dp))
+            @Composable fun undoRedo() {
+                Row(Modifier.raised(RoundedCornerShape(k.dp(13f))).padding(k.dp(2f)), verticalAlignment = Alignment.CenterVertically) {
+                    DeckButton(Lucide.Undo, "Undo", k, enabled = vm.canUndo, filled = false) { vm.undo() }
+                    DeckButton(Lucide.Redo, "Redo", k, enabled = vm.canRedo, filled = false) { vm.redo() }
                 }
-                DeckButton(Lucide.Undo, "Undo", k, enabled = vm.canUndo, filled = false) { vm.undo() }
-                DeckButton(Lucide.Redo, "Redo", k, enabled = vm.canRedo, filled = false) { vm.redo() }
+            }
+            if (roomy) Row(
+                // Wide: everything on one line.
+                Modifier.fillMaxWidth().panel(RoundedCornerShape(k.dp(18f))).height(k.dp(62f)).padding(horizontal = k.dp(10f)),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                    PlayheadText(vm, Palette.Accent, k)
+                    if (barW >= 600.dp) Text("  /  " + vm.tc(vm.totalUs), color = Palette.TextDim.copy(alpha = 0.75f), fontSize = 11.sp, fontFamily = Mono, maxLines = 1, softWrap = false)
+                }
+                playback()
+                Row(Modifier.weight(1f), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                    status()
+                    Spacer(Modifier.width(8.dp))
+                    undoRedo()
+                }
+            } else Column(Modifier.fillMaxWidth().panel(RoundedCornerShape(k.dp(18f))).padding(horizontal = k.dp(10f), vertical = k.dp(4f))) {
+                // Narrower: two rows, as on an upright phone, so all eight controls are always there.
+                Row(Modifier.fillMaxWidth().height(k.dp(if (slim) 36f else 26f)), verticalAlignment = Alignment.CenterVertically) {
+                    PlayheadText(vm, Palette.Accent, k)
+                    Spacer(Modifier.weight(1f))
+                    if (slim) UndoRedo(vm, k, side = 28f) else status()
+                }
+                Row(Modifier.fillMaxWidth().height(k.dp(if (compact) 52f else 58f)), horizontalArrangement = if (slim) Arrangement.Center else Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    playback()
+                    if (!slim) undoRedo()
+                }
             }
         }
-    }
-}
-
-/** A round transport button: a quiet circle behind a solid icon, dimmed when it can do nothing. */
-@Composable
-private fun DeckButton(icon: ImageVector, label: String, k: DeckUnit, enabled: Boolean = true, filled: Boolean = true, onClick: () -> Unit) {
-    Box(
-        Modifier.size(k.dp(if (filled) 38f else 34f)).clip(CircleShape).background(if (filled) Color(0xFF1C1D24) else Color.Transparent)
-            .clickable(enabled = enabled, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(icon, label, tint = if (enabled) Color(0xFFE4E5EA) else Soft.copy(alpha = 0.28f), modifier = Modifier.size(k.dp(if (filled) 17f else 19f)))
     }
 }
 
@@ -1755,7 +1850,7 @@ internal fun HdrToggle(
     Text(
         if (on) "HDR" else "SDR", color = if (on) Color.Black else Palette.Text.copy(alpha = 0.8f), fontSize = size, fontWeight = FontWeight.Bold,
         maxLines = 1, softWrap = false,
-        modifier = Modifier.clip(RoundedCornerShape(50)).background(if (on) Color(0xFFF2C14E) else Color(0xFF1A1B21))
+        modifier = (if (on) Modifier.shadow(2.dp, RoundedCornerShape(50)).clip(RoundedCornerShape(50)).background(Color(0xFFF2C14E)) else Modifier.raised(RoundedCornerShape(50), elevation = 2.dp))
             .clickable { vm.hdrChoice = !on }.padding(horizontal = padH, vertical = padV),
     )
 }
@@ -1768,8 +1863,8 @@ internal fun HdrToggle(
 private fun ProxyToggle(vm: EditorViewModel, k: DeckUnit) {
     val on = !vm.nativePlayback
     Row(
-        Modifier.clip(RoundedCornerShape(50)).background(if (on) Color(0xFF1A1B21) else Color(0xFF3A2A12))
-            .border(1.dp, if (on) Color(0xFF2B2E38) else Palette.Accent.copy(alpha = 0.7f), RoundedCornerShape(50))
+        (if (on) Modifier.raised(RoundedCornerShape(50), elevation = 2.dp) else Modifier.clip(RoundedCornerShape(50)).background(Color(0xFF3A2A12))
+            .border(1.dp, Palette.Accent.copy(alpha = 0.7f), RoundedCornerShape(50)))
             .clickable { vm.chooseNativePlayback(on) }.padding(horizontal = k.dp(8f), vertical = k.dp(3f)),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1833,14 +1928,7 @@ private fun FullPlayer(vm: EditorViewModel) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         DeckButton(Lucide.FrameBack, "Back one frame", k) { vm.stepFrames(-1); poke++ }
                         Spacer(Modifier.width(10.dp))
-                        Box(
-                            Modifier.size(56.dp).clip(CircleShape).background(Brush.verticalGradient(listOf(Color(0xFFF59A45), Palette.Accent)))
-                                .clickable { vm.togglePlay(); poke++ },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(if (vm.isPlaying) Lucide.Pause else Lucide.Play, if (vm.isPlaying) "Pause" else "Play", tint = Color(0xFF15161C),
-                                modifier = Modifier.padding(start = if (vm.isPlaying) 0.dp else 2.dp).size(22.dp))
-                        }
+                        PlayKey(vm.isPlaying, 56.dp) { vm.togglePlay(); poke++ }
                         Spacer(Modifier.width(10.dp))
                         DeckButton(Lucide.FrameForward, "Forward one frame", k) { vm.stepFrames(1); poke++ }
                     }
@@ -1853,7 +1941,7 @@ private fun FullPlayer(vm: EditorViewModel) {
                 }
                 val exit: @Composable () -> Unit = {
                     Box(
-                        Modifier.size(44.dp).clip(CircleShape).background(Color(0x99000000)).clickable { vm.fullscreen = false },
+                        Modifier.size(42.dp).raised(RoundedCornerShape(13.dp)).clickable { vm.fullscreen = false },
                         contentAlignment = Alignment.Center,
                     ) { Icon(Lucide.Minimize, "Leave full screen", tint = Color.White, modifier = Modifier.size(18.dp)) }
                 }
@@ -1932,20 +2020,21 @@ private fun SourceTag(vm: EditorViewModel, k: DeckUnit, short: Boolean = false) 
         EditorViewModel.Source.SCRUB, EditorViewModel.Source.OPTIMIZING -> Color(0xFFF0A23B)
     }
     val (fps, drops) = rememberFps(vm)
+    // A fixed width, whatever it says (the source, the frame rate while playing): nothing beside it ever moves when
+    // its words change, so the status row never jumps or flickers.
     Row(
-        Modifier.clip(RoundedCornerShape(50)).background(Color(0xFF1A1B21)).padding(horizontal = k.dp(8f), vertical = k.dp(3f)),
+        Modifier.width(k.dp(if (short) 96f else 150f)).raised(RoundedCornerShape(50), elevation = k.dp(2f)).padding(horizontal = k.dp(8f), vertical = k.dp(4f)),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.size(k.dp(6f)).clip(CircleShape).background(dot))
         Spacer(Modifier.width(k.dp(5f)))
         val playingFps = vm.isPlaying && fps > 0f
-        if (!(short && playingFps)) Text(text, color = Palette.Text.copy(alpha = 0.8f), fontSize = k.sp(10.5f), maxLines = 1, softWrap = false)
-        if (playingFps) {
-            Text(
-                (if (short) " " else "  ") + "%.0f fps".format(fps) + if (drops >= 0.5f) " · %.0f drop".format(drops) else "",
-                color = if (drops >= 0.5f) Palette.Danger else Palette.TextDim, fontSize = k.sp(10.5f), fontFamily = Mono, maxLines = 1, softWrap = false,
-            )
-        }
+        val words = if (playingFps) (if (short) "" else "$text  ") + "%3.0f fps".format(fps) + (if (drops >= 0.5f) " ·%2.0f drop".format(drops) else "") else text
+        Text(
+            words, color = if (playingFps && drops >= 0.5f) Palette.Danger else Palette.Text.copy(alpha = 0.8f), fontSize = k.sp(10.5f),
+            fontFamily = if (playingFps) Mono else null, maxLines = 1, softWrap = false, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
     }
 }
 
@@ -1965,13 +2054,12 @@ private fun TransportIcon(icon: ImageVector, label: String, tint: Color = Soft, 
 @Composable
 private fun Tools(vm: EditorViewModel, soon: (String) -> Unit, panel: Boolean = false) {
     com.graden.editor.RecomposeProbe.hit("Tools")
-    Column(Modifier.fillMaxWidth().background(Color(0xFF131419))) {
-        Box(Modifier.fillMaxWidth().height(1.dp).background(Palette.Line))
+    Column(Modifier.fillMaxWidth().background(Ground)) {
         // On a phone the tools are one strip that scrolls; in a tablet's side panel they wrap into rows.
-        if (panel) Wrap(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp), 4.dp, 6.dp) { ToolItems(vm, soon) }
+        if (panel) Wrap(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp), 8.dp, 8.dp) { ToolItems(vm, soon) }
         else Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) { ToolItems(vm, soon) }
     }
 }
@@ -2013,24 +2101,34 @@ private fun ToolItems(vm: EditorViewModel, soon: (String) -> Unit) {
         Tool(Lucide.Copy, "Duplicate") { vm.duplicateSelected() }
         return
     }
-    // Trim opens the trim page; a picture has no length of its own to trim, so it just shows its handles.
-    Tool(Lucide.Scissors, "Trim") { if (!vm.openTrim()) vm.selectAtPlayhead() }
+    // Trim opens the trim page; a picture has no length of its own to trim: its edges are brought into reach instead.
+    Tool(Lucide.Scissors, "Trim") { if (!vm.openTrim()) vm.showEdges() }
     val canSplit by remember { derivedStateOf { vm.canSplit } }
     Tool(Lucide.Split, "Split", enabled = canSplit) { vm.split() }
     Tool(Lucide.Trash, "Delete", color = Palette.Danger) { vm.deleteSelected() }
     if (picture) {
         Tool(Lucide.Palette, "Color", tinted = true) { vm.openColor() }
-        Tool(Lucide.Sparkles, "Effects", tinted = true) { soon("Effects") }
+        Box {
+            var copying by remember { mutableStateOf(false) }
+            Tool(Lucide.Copy, "Copy grade", width = 64.dp) { copying = true }
+            KPopover(copying, { copying = false }, width = 232.dp) {
+                CopyChoices(Modifier.padding(6.dp), onAll = { copying = false; vm.copyGrade() }, onParts = { copying = false; vm.openCopyParts() })
+            }
+        }
+        if (vm.copiedGrade != null) Tool(Lucide.Palette, vm.copiedParts?.let { "Paste ${it.size}" } ?: "Paste grade", width = 64.dp) { vm.pasteGrade() }
         Tool(Lucide.Crop, "Crop") { vm.openCrop() }
+        Tool(Lucide.Blend, "Blend", tinted = true) { vm.openBlend() }
         if (video) Tool(Lucide.Stabilize, "Stabilize", tinted = true) { vm.openStab() }
+        // The exact frame under the playhead, held for 1.5 s right after this clip on its layer.
+        if (video) Tool(Lucide.Pause, if (vm.stillBusy) "Freezing…" else "Freeze", enabled = !vm.stillBusy) { vm.freezeFrame() }
         if (video) Tool(Lucide.Aperture, "Cinema DOF", tinted = true, width = 70.dp) { vm.openCinema() }
-        Tool(Lucide.AnimIn, "In") { vm.selectedClipId?.let { vm.openFx(it, EditorViewModel.FxSlot.IN) } }
-        Tool(Lucide.AnimOut, "Out") { vm.selectedClipId?.let { vm.openFx(it, EditorViewModel.FxSlot.OUT) } }
+        Tool(Lucide.AnimIn, "Animation", width = 64.dp) { vm.selectedClipId?.let { vm.openFx(it, EditorViewModel.FxSlot.IN) } }
     }
     if (sound) Tool(Lucide.AudioLines, "Sound", tinted = true) { vm.openSound() }
     if (sound) Tool(Lucide.Captions, "Captions", tinted = true) { vm.pause(); vm.openCaptions(vm.selectedClipId) }
     // A video's sound copied out onto its own lane; the video keeps its sound until muted on its Sound page.
     if (kind == Selection.VIDEO) Tool(Lucide.Volume, "Extract") { vm.extractSound() }
+    if (sound) Tool(Lucide.AudioWave, "Mark beats", width = 64.dp, tinted = true) { vm.openBeats() }
     if (kind != Selection.PICTURE) Tool(Lucide.Gauge, "Speed") { vm.openTrim(bySpeed = true) }
     Tool(Lucide.Copy, "Duplicate") { vm.duplicateSelected() }
     // Lit while the clip plays backwards; while its reversed copy is being made, tapping again stops it.
@@ -2041,17 +2139,29 @@ private fun ToolItems(vm: EditorViewModel, soon: (String) -> Unit) {
 
 }
 
+private val ToolWarm = Brush.verticalGradient(listOf(Color(0xFF3A2918), Color(0xFF261A10)))
+private val ToolWarmRim = Brush.verticalGradient(listOf(Color(0x55F0872B), Color(0x10F0872B)))
+
 @Composable
-private fun Tool(icon: ImageVector, label: String, enabled: Boolean = true, tinted: Boolean = false, color: Color = Soft, width: androidx.compose.ui.unit.Dp = 54.dp, onClick: () -> Unit) {
-    val ink = if (tinted) Palette.Accent else color
+private fun Tool(icon: ImageVector, label: String, enabled: Boolean = true, tinted: Boolean = false, color: Color = Soft, width: androidx.compose.ui.unit.Dp = 54.dp, soon: Boolean = false, onClick: () -> Unit) {
+    val ink = if (soon) color.copy(alpha = 0.5f) else if (tinted) Palette.Accent else color
+    // Each tool a small raised tile; the page tools (Color, Effects…) are warm-tinted ones.
+    val shape = RoundedCornerShape(12.dp)
+    Box {
     Column(
-        Modifier.width(width).clip(RoundedCornerShape(10.dp)).background(if (tinted) Color(0xFF2A1F15) else Color.Transparent)
-            .clickable(enabled = enabled, onClick = onClick).alpha(if (enabled) 1f else 0.35f).padding(vertical = 5.dp),
+        Modifier.width(width).alpha(if (enabled) 1f else 0.35f).shadow(3.dp, shape, ambientColor = Color.Black, spotColor = Color.Black).clip(shape)
+            .background(if (tinted) ToolWarm else Kit.RaisedFill).border(1.dp, if (tinted) ToolWarmRim else Kit.Rim, shape)
+            .clickable(enabled = enabled, onClick = onClick).padding(vertical = 7.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Icon(icon, null, tint = ink, modifier = Modifier.size(19.dp))
         Spacer(Modifier.height(3.dp))
         Text(label, color = ink, fontSize = 10.sp, maxLines = 1, softWrap = false)
+    }
+    if (soon) Text(
+        "SOON", color = Kit.Ink, fontSize = 7.5.sp, lineHeight = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.4.sp,
+        modifier = Modifier.align(Alignment.TopEnd).padding(3.dp).clip(RoundedCornerShape(5.dp)).background(Palette.Accent).padding(horizontal = 4.dp, vertical = 1.dp),
+    )
     }
 }
 
@@ -2069,7 +2179,7 @@ private fun BottomNav(kind: Selection, onEdit: () -> Unit, soon: (String) -> Uni
         Row(Modifier.fillMaxWidth()) {
             NavItem(Lucide.Scissors, "Edit", active = true, onClick = onEdit)
             if (hasPicture) NavItem(Lucide.Palette, "Color") { soon("The Color page") }
-            if (hasPicture) NavItem(Lucide.Sparkles, "Effects") { soon("The Effects page") }
+            if (hasPicture) NavItem(Lucide.Sparkles, "Effects") { onEdit() }
             if (hasSound) NavItem(Lucide.AudioLines, "Audio") { soon("The Audio page") }
             // Export lives in the top bar; this place is kept for the AI tools to come.
             NavItem(Lucide.Bot, "AI") { soon("AI tools") }

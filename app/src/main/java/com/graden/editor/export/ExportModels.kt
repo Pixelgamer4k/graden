@@ -272,6 +272,22 @@ data class ExportSettings(
 /** A named starting point. [apply] fills in the settings for a project of [w]×[h]. */
 data class ExportPreset(val name: String, val note: String, val user: Boolean = false, val apply: (ExportSettings, Int, Int) -> ExportSettings)
 
+/** Where exports are saved: Movies/Graden by default, or a folder the user picked (a document tree, kept permission). */
+object ExportFolder {
+    private const val PREFS = "export_folder"
+    fun tree(context: Context): android.net.Uri? = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("tree", null)?.let(android.net.Uri::parse)
+    fun set(context: Context, tree: android.net.Uri?) {
+        if (tree != null) runCatching {
+            context.contentResolver.takePersistableUriPermission(tree, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        }
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("tree", tree?.toString()).apply()
+    }
+    /** A short name for the chosen folder. */
+    fun label(context: Context): String = tree(context)?.let { t ->
+        runCatching { android.provider.DocumentsContract.getTreeDocumentId(t).substringAfter(':').ifEmpty { "Storage" } }.getOrNull()
+    } ?: "Movies/Graden"
+}
+
 object ExportPresets {
     /** Scales the project's shape to [shortSide] on its short side. */
     private fun scaled(w: Int, h: Int, shortSide: Int): Pair<Int, Int> {
@@ -291,6 +307,22 @@ object ExportPresets {
         ExportPreset("YouTube 1080p", "H.264 · 1080p · Best") { s, w, h ->
             val (a, b) = scaled(w, h, 1080)
             s.copy(codec = VideoCodec.H264, container = Container.MP4, width = a, height = b, quality = QualityMode.AUTO_BEST, audioBitrate = 320_000)
+        },
+        // Social apps re-encode HDR badly (washed out or blown out on TikTok): these always write SDR, 8-bit Rec.709.
+        ExportPreset("TikTok", "H.264 · 1080 · SDR · 20 Mbps") { s, w, h ->
+            val (a, b) = scaled(w, h, 1080)
+            s.copy(codec = VideoCodec.H264, container = Container.MP4, width = a, height = b, quality = QualityMode.RESTRICT, bitrate = 20_000_000, audioBitrate = 256_000,
+                bitDepth = 8, output = "Rec.709 Gamma 2.4")
+        },
+        ExportPreset("Instagram", "H.264 · 1080 · SDR · 16 Mbps") { s, w, h ->
+            val (a, b) = scaled(w, h, 1080)
+            s.copy(codec = VideoCodec.H264, container = Container.MP4, width = a, height = b, quality = QualityMode.RESTRICT, bitrate = 16_000_000, audioBitrate = 256_000,
+                bitDepth = 8, output = "Rec.709 Gamma 2.4")
+        },
+        ExportPreset("YouTube Shorts", "H.264 · 1080 · SDR · 25 Mbps") { s, w, h ->
+            val (a, b) = scaled(w, h, 1080)
+            s.copy(codec = VideoCodec.H264, container = Container.MP4, width = a, height = b, quality = QualityMode.RESTRICT, bitrate = 25_000_000, audioBitrate = 320_000,
+                bitDepth = 8, output = "Rec.709 Gamma 2.4")
         },
         ExportPreset("Reel / Short", "H.264 · 1080 short side · 25 Mbps") { s, w, h ->
             val (a, b) = scaled(w, h, 1080)

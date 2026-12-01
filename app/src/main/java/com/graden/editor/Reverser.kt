@@ -39,6 +39,7 @@ import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * Writes a copy of part of a file that plays backwards, picture and sound.
@@ -159,8 +160,10 @@ object Reverser {
             val track = (0 until ex.trackCount).firstOrNull { ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true } ?: return null
             val fmt = ex.getTrackFormat(track)
             ex.selectTrack(track)
-            ex.seekTo(fromUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-            val dec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!)
+            val mime = fmt.getString(MediaFormat.KEY_MIME)!!
+            val shiftUs = AudioCodecs.prepare(fmt)
+            AudioCodecs.seek(ex, mime, fromUs + shiftUs)
+            val dec = AudioCodecs.decoder(mime)
             codec = dec
             dec.configure(fmt, null, null, 0)
             dec.start()
@@ -180,7 +183,7 @@ object Reverser {
                             val buf = dec.getInputBuffer(i)!!
                             val n = ex.readSampleData(buf, 0)
                             val t = ex.sampleTime
-                            if (n < 0 || t > toUs) {
+                            if (n < 0 || t > toUs + shiftUs) {
                                 dec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                 inputDone = true
                             } else {
@@ -202,8 +205,9 @@ object Reverser {
                         val inBytes = if (float) 4 else 2
                         val frames = info.size / (inBytes * channels)
                         val dt = 1_000_000.0 / rate
-                        val first = ((fromUs - info.presentationTimeUs) / dt).toInt().coerceIn(0, frames)
-                        val last = ((toUs - info.presentationTimeUs) / dt).toInt().coerceIn(0, frames)
+                        val at = info.presentationTimeUs - shiftUs
+                        val first = ((fromUs - at) / dt).roundToInt().coerceIn(0, frames)
+                        val last = ((toUs - at) / dt).roundToInt().coerceIn(0, frames)
                         val count = (last - first) * channels
                         if (count > 0) {
                             if (scratch.size < count * 2) scratch = ByteArray(count * 2)
@@ -240,7 +244,8 @@ object Reverser {
             setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16_384)
         }
-        val enc = MediaCodec.createEncoderByType(MimeTypes.AUDIO_AAC)
+        val leadIn = AudioCodecs.leadIn(p.sampleRate, p.channels)
+        val enc = AudioCodecs.aacEncoder()
         val frameBytes = 2 * p.channels
         val samples = ArrayList<Sample>()
         var outFormat: MediaFormat? = null
@@ -251,6 +256,7 @@ object Reverser {
                 val total = raf.length() / frameBytes
                 var left = total
                 var written = 0L
+                var pad = leadIn.pad
                 var inputDone = false
                 val info = MediaCodec.BufferInfo()
                 var chunk = ByteArray(0)
@@ -260,7 +266,13 @@ object Reverser {
                         val i = enc.dequeueInputBuffer(5_000)
                         if (i >= 0) {
                             val buf = enc.getInputBuffer(i)!!
-                            if (left <= 0) {
+                            if (pad > 0) {
+                                val n = min(pad, buf.capacity() / frameBytes)
+                                buf.clear()
+                                repeat(n * frameBytes) { buf.put(0) }
+                                enc.queueInputBuffer(i, 0, n * frameBytes, 0L, 0)
+                                pad -= n
+                            } else if (left <= 0) {
                                 enc.queueInputBuffer(i, 0, 0, written * 1_000_000L / p.sampleRate, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                 inputDone = true
                             } else {
@@ -287,7 +299,7 @@ object Reverser {
                             val data = ByteArray(info.size)
                             buf.position(info.offset)
                             buf.get(data)
-                            samples += Sample(data, info.presentationTimeUs, info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME)
+                            leadIn.next()?.let { at -> samples += Sample(data, at, info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) }
                         }
                         enc.releaseOutputBuffer(o, false)
                         if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break

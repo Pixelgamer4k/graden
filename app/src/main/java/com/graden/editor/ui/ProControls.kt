@@ -98,6 +98,8 @@ private const val SLOP = 10f
  * so it applies to any screen by its size, never by device.
  */
 internal val LocalDense = androidx.compose.runtime.compositionLocalOf { false }
+/** The controls at their very lowest: wheels one at a time, with their controls beside them. */
+internal val LocalTiny = androidx.compose.runtime.compositionLocalOf { false }
 
 /** Light ticks every [step] while dragging, a firm click on reaching [neutral]. */
 private class Haptics(private val view: android.view.View, private val step: Float, private val neutral: Float) {

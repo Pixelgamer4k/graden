@@ -83,29 +83,21 @@ import kotlin.math.min
 /** Stabilize: the clip's camera motion measured and smoothed, on its own page under the preview. */
 @Composable
 fun StabTopBar(vm: EditorViewModel) {
-    BackHandler { vm.closeStab() }
+    BackHandler(vm.stabOpen) { vm.closeStab() }
     val l = vm.stabTarget
     val name = l?.let { vm.assets[it.clip.assetId]?.name } ?: "No clip"
-    Row(Modifier.fillMaxWidth().height(50.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        BarIcon(Lucide.X, "Close") { vm.closeStab() }
-        Column(Modifier.weight(1f).padding(start = 4.dp)) {
-            Text("Stabilize", color = Palette.Accent, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+    Row(Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        BarKey(Lucide.X, "Close") { vm.closeStab() }
+        Column(Modifier.weight(1f).padding(start = 2.dp)) {
+            Text("Stabilize", color = Palette.Accent, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
             Text(name, color = Palette.TextDim, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        BarIcon(Lucide.RotateCcw, "Remove stabilization", enabled = l?.clip?.stab != null) { vm.removeStab() }
-        BarIcon(Lucide.Undo, "Undo", enabled = vm.canUndo) { vm.undo() }
-        BarIcon(Lucide.Redo, "Redo", enabled = vm.canRedo) { vm.redo() }
-        Spacer(Modifier.width(4.dp))
-        Box(Modifier.clip(RoundedCornerShape(50)).background(Palette.Accent).clickable { vm.closeStab() }.padding(horizontal = 14.dp, vertical = 7.dp)) {
-            Text("Done", color = Color.Black, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        BarGroup {
+            GroupKey(Lucide.Undo, "Undo", enabled = vm.canUndo) { vm.undo() }
+            GroupKey(Lucide.Redo, "Redo", enabled = vm.canRedo) { vm.redo() }
         }
-    }
-}
-
-@Composable
-private fun BarIcon(icon: ImageVector, label: String, enabled: Boolean = true, tint: Color = Pro.Text, onClick: () -> Unit) {
-    Box(Modifier.size(38.dp).clip(CircleShape).clickable(enabled = enabled, onClick = onClick), contentAlignment = Alignment.Center) {
-        Icon(icon, label, tint = if (enabled) tint else Pro.Faint, modifier = Modifier.size(18.dp))
+        BarKey(Lucide.RotateCcw, "Remove stabilization", enabled = l?.clip?.stab != null) { vm.removeStab() }
+        DoneKey { vm.closeStab() }
     }
 }
 
@@ -132,7 +124,10 @@ private val PRESETS = listOf(
 
 @Composable
 fun StabBody(vm: EditorViewModel, modifier: Modifier) {
-    val l = vm.stabTarget
+    // Still showing its clip while the page slides away.
+    var last by remember { mutableStateOf(vm.stabTarget) }
+    if (vm.stabOpen) last = vm.stabTarget
+    val l = last
     if (l == null) {
         Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { Text("The clip is gone", color = Pro.Dim, fontSize = 13.sp) }
         return
@@ -175,47 +170,22 @@ fun StabBody(vm: EditorViewModel, modifier: Modifier) {
 /** Timecode, frame steps, play, and the compare switch: as shot, or stabilised. */
 @Composable
 private fun StabTransport(vm: EditorViewModel, startUs: Long, endUs: Long) {
-    val view = LocalView.current
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val u = maxWidth.coerceAtMost(440.dp) / 400f
-        Row(Modifier.fillMaxWidth().height(u * 52f).padding(horizontal = u * 10f), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(vm.tc((vm.playheadUs - startUs).coerceAtLeast(0L)), color = Palette.Accent, fontSize = 13.sp, fontFamily = Pro.Mono, maxLines = 1, softWrap = false)
-                Text("of " + vm.tc(endUs - startUs), color = Pro.Dim, fontSize = 10.sp, fontFamily = Pro.Mono, maxLines = 1, softWrap = false)
+    PageDeck(
+        left = { k ->
+            Column(verticalArrangement = Arrangement.spacedBy(k.dp(2f))) {
+                DeckTime(Palette.Accent, 12.5f, k) { vm.tc((vm.playheadUs - startUs).coerceAtLeast(0L)) }
+                Text("of " + vm.tc(endUs - startUs), color = Pro.Dim, fontSize = k.sp(9.5f), lineHeight = k.sp(12f), fontFamily = Pro.Mono, maxLines = 1, softWrap = false)
             }
-            Box(Modifier.size(u * 36f).clip(CircleShape).clickable { vm.stepFrames(-1) }, contentAlignment = Alignment.Center) {
-                Icon(Lucide.ChevronsLeft, "Back one frame", tint = Pro.Text, modifier = Modifier.size(u * 18f))
-            }
-            Box(
-                Modifier.size(u * 40f).clip(CircleShape).background(Palette.Accent).clickable {
-                    if (vm.playheadUs >= endUs - 40_000) vm.seek(startUs)
-                    vm.togglePlay()
-                },
-                contentAlignment = Alignment.Center,
-            ) { Icon(if (vm.isPlaying) Lucide.Pause else Lucide.Play, "Play", tint = Color.Black, modifier = Modifier.size(u * 18f)) }
-            Box(Modifier.size(u * 36f).clip(CircleShape).clickable { vm.stepFrames(1) }, contentAlignment = Alignment.Center) {
-                Icon(Lucide.ChevronsRight, "Forward one frame", tint = Pro.Text, modifier = Modifier.size(u * 18f))
-            }
-            Spacer(Modifier.width(u * 8f))
-            // Before / after, as a two-way switch.
-            Row(
-                Modifier.weight(1.25f).height(u * 34f).clip(RoundedCornerShape(50)).background(Pro.Well).border(1.dp, Pro.Line, RoundedCornerShape(50)).padding(u * 3f),
-            ) {
-                for ((i, label) in listOf("As shot", "Stable").withIndex()) {
-                    val on = (i == 0) == vm.stabCompare
-                    Box(
-                        Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(50)).background(if (on) Color(0xFF2E2418) else Color.Transparent)
-                            .clickable {
-                                if (vm.stabCompare != (i == 0)) view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                vm.stabCompare = i == 0
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(label, color = if (on) Palette.Accent else Pro.Dim, fontSize = 11.5.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, softWrap = false)
-                    }
-                }
-            }
+        },
+        // Before / after, as a two-way switch.
+        right = { k -> KSegmented(listOf("As shot", "Stable"), if (vm.stabCompare) 0 else 1, Modifier.width(k.dp(110f)), size = k.sp(11f)) { vm.stabCompare = it == 0 } },
+    ) { k ->
+        DeckButton(Lucide.FrameBack, "Back one frame", k, side = 33f) { vm.stepFrames(-1) }
+        PlayKey(vm.isPlaying, k.dp(44f)) {
+            if (vm.playheadUs >= endUs - 40_000) vm.seek(startUs)
+            vm.togglePlay()
         }
+        DeckButton(Lucide.FrameForward, "Forward one frame", k, side = 33f) { vm.stepFrames(1) }
     }
 }
 
@@ -327,7 +297,7 @@ private fun Unmeasured(vm: EditorViewModel, measured: Boolean) {
         )
         Spacer(Modifier.height(12.dp))
         Box(
-            Modifier.fillMaxWidth().height(50.dp).clip(RoundedCornerShape(14.dp)).background(Palette.Accent).clickable { vm.analyseOrApply() },
+            Modifier.fillMaxWidth().height(50.dp).raised(RoundedCornerShape(16.dp), on = true, elevation = 6.dp).clickable { vm.analyseOrApply() },
             contentAlignment = Alignment.Center,
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {

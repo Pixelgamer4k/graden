@@ -421,6 +421,10 @@ private fun AssetCard(
                 androidx.compose.material3.DropdownMenu(menu, { menu = false }) {
                     Text(a.name, color = Kit.Dim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp).width(200.dp))
                     Text("Hold and drag it onto the timeline", color = Kit.Faint, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 6.dp))
+                    if (from == null) androidx.compose.material3.DropdownMenuItem(
+                        { Text("Add to timeline", color = Kit.Text, fontSize = 15.sp) }, { menu = false; vm.addAsset(a) },
+                        leadingIcon = { Icon(Lucide.Plus, null, tint = Kit.Text, modifier = Modifier.size(16.dp)) },
+                    )
                     if (from != null) androidx.compose.material3.DropdownMenuItem(
                         { Text("Add to this project", color = Kit.Text, fontSize = 15.sp) }, { menu = false; vm.adopt(a) },
                         leadingIcon = { Icon(Lucide.Plus, null, tint = Kit.Text, modifier = Modifier.size(16.dp)) },
@@ -595,6 +599,13 @@ fun ImportWindow(vm: EditorViewModel) {
                         ) { CircularProgressIndicator(Modifier.size(14.dp), color = Palette.TextDim, strokeWidth = 1.5.dp) }
                     }
                 }
+            }
+            // Several files: they can go straight onto the timeline, in the order they were picked.
+            if (total > 1) Row(Modifier.fillMaxWidth().padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Add to the timeline in this order", color = Kit.Text, fontSize = 14.sp)
+                }
+                KToggle(vm.importToTimeline) { vm.chooseImportToTimeline(it) }
             }
             Spacer(Modifier.height(16.dp))
             Box(Modifier.fillMaxWidth().height(8.dp).clip(CircleShape).background(Kit.Raised)) {

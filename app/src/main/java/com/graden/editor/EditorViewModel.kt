@@ -1,5 +1,7 @@
 package com.graden.editor
 
+import androidx.compose.ui.graphics.asAndroidBitmap
+
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
@@ -68,7 +70,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val MEDIA_SORTS = listOf("Newest", "Oldest", "Name A–Z", "Name Z–A", "Largest", "Longest")
     }
 
-    class Located(val trackId: Int, val clip: Clip, val startUs: Long)
+    data class Located(val trackId: Int, val clip: Clip, val startUs: Long)
 
     /**
      * Where a dragged clip would land: at [startUs] on track [trackId] (or on a new one). On V0 it is
@@ -123,8 +125,14 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 restExec.execute { grabbers[0].close() }
                 restExec2.execute { grabbers[1].close() }
                 thumbs.paused = true
+                // Nothing else may hold a hardware codec while exporting: the scrub decoder, the cut page's player and
+                // proxies being made all let go, and proxies carry on afterwards.
+                scrub.idle()
+                if (trimSession == null && trimPlayerLazy.isInitialized()) runCatching { trimPlayer.stop() }
+                proxyBuilder.held = true
             } else {
                 thumbs.paused = false
+                proxyBuilder.held = false
                 syncLayers(true)
             }
         }
@@ -201,7 +209,12 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         fun consider(e: Long) { val d = abs(e - us); if (e >= 0 && d < bestD) { bestD = d; best = e } }
         consider(0L)
         if (withPlayhead) consider(playhead)
-        for (t in tracks) if (t.id != exceptLane) for (c in t.clips) if (c.id != exceptId) { consider(c.startUs); consider(c.endUs) }
+        for (t in tracks) if (t.id != exceptLane) for (c in t.clips) {
+            if (c.id != exceptId) { consider(c.startUs); consider(c.endUs) }
+            // Beats and flags catch too; a clip's own stay where they are while its edges are pulled, so they count as well.
+            for (b in c.beatTimes) consider(b)
+        }
+        for (m in markers) consider(m)
         return best
     }
     var drop by mutableStateOf<DropTarget?>(null)
@@ -215,6 +228,12 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         private set
     /** -1 or 1 while the left or right edge of the selected clip is being trimmed, else 0. */
     var trimSide by mutableIntStateOf(0)
+        private set
+    /** The clip whose beats are being marked; null when the panel is shut. */
+    var beatsClipId by mutableStateOf<Long?>(null)
+        private set
+    /** How fast the timeline plays: 1, or half while marking beats by ear. */
+    var playRate by mutableFloatStateOf(1f)
         private set
     private var lastDropLane = Int.MIN_VALUE
     private var lastDropSlot = -1L
@@ -613,6 +632,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             lockedTracks = ui.locked
             laneScroll = 0f
             playheadUs = ui.playheadUs
+            markers = ui.markers
             apply(loaded.tracks, save = false)
             projectId = id
         }
@@ -771,7 +791,37 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         // The list stays while the window fades out; the next import starts a new one.
         importOpen = false
         importJobs.clear()
-        mediaBoxOpen = true
+        if (importToTimeline && importSession.isNotEmpty()) {
+            addAssets(importSession.mapNotNull { assets[it] })
+            mediaBoxOpen = false
+        } else mediaBoxOpen = true
+    }
+
+    /** Imported files go straight onto the timeline, in the order they were picked (remembered on this phone). */
+    var importToTimeline by mutableStateOf(getApplication<Application>().getSharedPreferences("media", 0).getBoolean("toTimeline", false))
+        private set
+    fun chooseImportToTimeline(v: Boolean) { importToTimeline = v; getApplication<Application>().getSharedPreferences("media", 0).edit().putBoolean("toTimeline", v).apply() }
+
+    /** How long a photo lasts when added (µs); its edges are dragged on the timeline to change that. */
+    val photoUs = 3_000_000L
+
+    /** Puts [list] one after another at the end of V0 (sounds on the first audio lane), as one undo step. */
+    fun addAssets(list: List<MediaAsset>) {
+        if (list.isEmpty() || V0 in lockedTracks) return
+        var ts = tracks
+        var last: Long? = null
+        for (a in list) {
+            val clip = Clip(nextClipId++, a.id, 0L, if (a.isImage) photoUs else a.durationUs)
+            ts = if (a.isAudio) {
+                val t = ts.filter { !it.video && it.id !in lockedTracks }.minByOrNull { it.id }
+                val at = t?.endUs ?: 0L
+                insert(ts, clip, t?.id ?: NEW_AUDIO, false, at)
+            } else insert(ts, clip, V0, true, ts.first { it.id == V0 }.endUs)
+            last = clip.id
+        }
+        commit(ts)
+        selectedClipId = last
+        tell("${list.size} added to the timeline")
     }
 
     /** Closing the import window early: files still being read or made into proxies are not imported. */
@@ -982,6 +1032,16 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
      * The colour path of a picture of [c] in the preview, as [ColorPipe] packs it. On an HDR screen the preview is
      * Rec.2100 PQ, its highlights rolled off to what the screen can show; otherwise Rec.709.
      */
+    /** The width in pixels of the picture the players show for [c]: its playback proxy's, or the original's. */
+    fun proxyWidthOf(c: Clip?): Int {
+        val a = c?.let { assets[it.assetId] } ?: return 0
+        if (a.width <= 0 || a.height <= 0) return 0
+        if (a.isImage || nativePlayback || a.id !in playProxies) return a.width
+        val short = minOf(a.width, a.height)
+        val ss = DeviceProfiler.proxyShortSide(a.tier)
+        return if (short <= ss) a.width else a.width * ss / short
+    }
+
     fun cmFor(c: Clip?, native: Boolean, scrub: Boolean = false): FloatArray? {
         colourProbes
         if (c == null) return null
@@ -1230,7 +1290,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Tap on a media card: video goes after the last clip on V0, audio to the first audio lane at the playhead. */
     fun addAsset(a: MediaAsset) {
-        val clip = Clip(nextClipId++, a.id, 0L, a.durationUs)
+        val clip = Clip(nextClipId++, a.id, 0L, if (a.isImage) photoUs else a.durationUs)
         if (a.isAudio) {
             val t = tracks.filter { !it.video && it.id !in lockedTracks }.minByOrNull { it.id }
             commit(insert(tracks, clip, t?.id ?: NEW_AUDIO, false, playheadUs))
@@ -1425,8 +1485,12 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         var best = startUs
         var bestEdge: Long? = null
         var bestDistance = (snapPx / pxPerSec * 1e6f).toLong()
+        // What of the clip can catch: its two ends, and any beat marked in it.
+        val own = excludeId?.let(::locate)?.clip
+        val parts = listOf(0L, durationUs) + (own?.beatTimes?.map { it - own.startUs } ?: emptyList())
         fun consider(edge: Long) {
-            for (candidate in longArrayOf(edge, edge - durationUs)) {
+            for (part in parts) {
+                val candidate = edge - part
                 val d = abs(candidate - startUs)
                 if (candidate >= 0 && d < bestDistance) {
                     bestDistance = d
@@ -1440,7 +1504,9 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         for (t in tracks) for (c in t.clips) if (c.id != excludeId) {
             consider(c.startUs)
             consider(c.endUs)
+            for (b in c.beatTimes) consider(b)
         }
+        for (m in markers) consider(m)
         guide(bestEdge)
         return best
     }
@@ -1481,11 +1547,284 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val target = splitTarget() ?: return
         val c = target.clip
         val local = playheadUs - c.startUs
+        val (left, right) = halves(c, local)
+        commit(withClip(c.id) { listOf(left, right) })
+        selectedClipId = right.id
+    }
+
+    /** [c] cut in two [local] into it. */
+    private fun halves(c: Clip, local: Long): Pair<Clip, Clip> {
         // Both pieces keep the placement and sound; arrival effects stay with the left piece, departure ones go right.
         val cutSrc = c.srcAt(local)
-        val right = c.copy(id = nextClipId++, inUs = cutSrc, startUs = c.startUs + local, transition = null, animIn = null, snd = c.snd.copy(fadeInUs = 0L))
-        commit(withClip(c.id) { listOf(it.copy(outUs = cutSrc, animOut = null, snd = it.snd.copy(fadeOutUs = 0L)), right) })
-        selectedClipId = right.id
+        // A ramp is cut too: each piece keeps the speeds it had over its own part of the source.
+        val u = (cutSrc - c.inUs).toFloat() / c.srcLenUs.coerceAtLeast(1L)
+        fun part(a: Float, b: Float) = Ramp.slice(c.ramp, a, b)
+        val right = c.copy(id = nextClipId++, inUs = cutSrc, startUs = c.startUs + local, transition = null, animIn = null, snd = c.snd.copy(fadeInUs = 0L), ramp = part(u, 1f))
+        return c.copy(outUs = cutSrc, animOut = null, snd = c.snd.copy(fadeOutUs = 0L), ramp = part(0f, u)) to right
+    }
+
+    // ---- speed ramps ---------------------------------------------------------------------------------------------------
+
+    /** Sets the selected clip's speed curve (empty: back to one speed), keeping where it starts; one undo step. */
+    fun setRamp(r: List<Float>, live: Boolean = false) {
+        val l = selectedClipId?.let(::locate) ?: return
+        if (l.trackId in lockedTracks || l.clip.isCaption || assets[l.clip.assetId]?.isImage == true) return
+        val old = l.clip
+        var nc = old.copy(ramp = if (Ramp.isFree(r)) r else r.map { it.coerceIn(0.1f, 10f) })
+        // The average speed, which the rest of the editor reads where it only needs a rough figure.
+        nc = if (r.isEmpty()) nc.copy(speed = 1f) else nc.copy(speed = (nc.srcLenUs.toFloat() / nc.durationUs.coerceAtLeast(1L)).coerceIn(0.1f, 10f))
+        // What comes after it on its lane moves with its new end, so nothing overlaps.
+        val delta = nc.endUs - old.endUs
+        val ts = tracks.map { t ->
+            if (t.id != l.trackId) t
+            else t.copy(clips = t.clips.map { x -> if (x.id == old.id) nc else if (x.startUs >= old.endUs) x.copy(startUs = x.startUs + delta) else x })
+        }
+        if (live) { if (canvasBefore == null) canvasBefore = tracks; tracks = ts } else commit(ts)
+    }
+
+    /** The speed curve sheet is open. */
+    var rampOpen by mutableStateOf(false)
+    fun openRamp() {
+        val l = selectedClipId?.let(::locate) ?: return
+        if (l.clip.isCaption || assets[l.clip.assetId]?.isImage == true) return
+        pause(); rampOpen = true
+    }
+
+    fun rampEditEnd() {
+        val before = canvasBefore ?: return
+        canvasBefore = null
+        if (before != tracks) { pushUndo(before); apply(tracks) }
+    }
+
+    // ---- beats ------------------------------------------------------------------------------------------------------
+
+    /** A beat as it lies on the timeline: the clip it belongs to, its source time there, and its number, counted along the whole timeline. */
+    class Beat(val clipId: Long, val srcUs: Long, val timeUs: Long, val n: Int)
+
+    /** Every beat on the timeline in order, by clip. Numbers follow time, so a clip moved between others renumbers them. */
+    val beats: Map<Long, List<Beat>> by androidx.compose.runtime.derivedStateOf {
+        val all = ArrayList<Triple<Long, Long, Long>>()
+        for (t in tracks) for (c in t.clips) for (b in c.beats) if (b >= c.inUs && b < c.outUs) all += Triple(c.startUs + c.localOfSrc(b), c.id, b)
+        all.sortWith(compareBy({ it.first }, { it.second }))
+        var n = 0
+        var last = Long.MIN_VALUE
+        // Two at the very same moment (a sound and its copy) are one beat, with one number.
+        all.map { (at, id, src) -> if (at - last > 2_000L || n == 0) { n++; last = at }; Beat(id, src, at, n) }.groupBy { it.clipId }
+    }
+
+    /** All of them in order. */
+    val beatList: List<Beat> by androidx.compose.runtime.derivedStateOf { beats.values.flatten().sortedWith(compareBy({ it.timeUs }, { it.clipId })) }
+
+    fun beatsClip(): Clip? = beatsClipId?.let(::locate)?.clip
+
+    fun canBeat(c: Clip): Boolean = !c.isCaption && assets[c.assetId]?.let { it.hasAudio || it.isAudio } == true
+
+    fun openBeats(id: Long? = selectedClipId) {
+        val c = id?.let(::locate)?.clip ?: return
+        if (!canBeat(c)) return
+        canvasEditEnd()
+        pause()
+        actionClipId = null
+        assets[c.assetId]?.let { waves.request(it) }
+        beatsClipId = c.id
+        selectedClipId = c.id
+        if (playheadUs < c.startUs || playheadUs >= c.endUs) seek(c.startUs)
+    }
+
+    fun closeBeats() {
+        if (isPlaying) pause()
+        choosePlayRate(1f)
+        beatsClipId = null
+    }
+
+    fun choosePlayRate(r: Float) {
+        playRate = r
+        layers.values.forEach { it.rate = r }
+    }
+
+    /** Plays the clip being marked, from the playhead (from its start again at its end), and stops at its end. */
+    fun playBeats() {
+        if (isPlaying) { pause(); return }
+        val c = beatsClip() ?: return
+        if (playheadUs < c.startUs || playheadUs >= c.endUs - 60_000L) seek(c.startUs)
+        togglePlay()
+        stopAtUs = c.endUs
+    }
+
+    /** The marked clip's beat right at the playhead, if there is one. */
+    fun beatHere(): Beat? {
+        val id = beatsClipId ?: return null
+        val reach = (600_000f / meta.fps).toLong().coerceAtLeast(12_000L)
+        return beats[id]?.minByOrNull { abs(it.timeUs - playheadUs) }?.takeIf { abs(it.timeUs - playheadUs) <= reach }
+    }
+
+    /** Marks a beat at the playhead, also while playing. */
+    fun addBeat() {
+        val c = beatsClip() ?: return
+        if (playheadUs < c.startUs || playheadUs >= c.endUs) return
+        val src = c.srcAt(playheadUs - c.startUs)
+        // A finger that bounces does not leave two.
+        if (c.beats.any { abs(it - src) < 40_000L * c.speed }) return
+        setBeats(c.id, (c.beats + src).sorted())
+    }
+
+    fun removeBeat(clipId: Long, srcUs: Long) {
+        val c = locate(clipId)?.clip ?: return
+        if (srcUs in c.beats) setBeats(clipId, c.beats - srcUs)
+    }
+
+    /** Takes away every beat the clip plays (those trimmed out of view stay). */
+    fun clearBeats() {
+        val c = beatsClip() ?: return
+        setBeats(c.id, c.beats.filter { it !in c.inUs until c.outUs })
+    }
+
+    /** One undo step, without stopping or reloading anything that plays. */
+    private fun setBeats(id: Long, list: List<Long>) {
+        if (locate(id)?.trackId in lockedTracks || locate(id)?.clip?.beats == list) return
+        pushUndo(tracks)
+        tracks = withClip(id) { listOf(it.copy(beats = list)) }
+        canUndo = true
+        canRedo = false
+        hapticTick++
+        save()
+    }
+
+    fun jumpBeat(forward: Boolean) {
+        val list = beatsClipId?.let { beats[it] } ?: return
+        (if (forward) list.firstOrNull { it.timeUs > playheadUs + 4_000 } else list.lastOrNull { it.timeUs < playheadUs - 4_000 })?.let { seek(it.timeUs) }
+    }
+
+    // ---- markers -----------------------------------------------------------------------------------------------------
+
+    /** Flags on the timeline (µs), set by a double tap on the playhead's time, also while playing; the magnet catches them. */
+    var markers by mutableStateOf<List<Long>>(emptyList())
+        private set
+
+    /** Plants a flag at the playhead, or takes away the one there. Does not stop playback. */
+    fun toggleMarker() {
+        val tol = (1_000_000f / meta.fps).toLong()
+        val near = markers.firstOrNull { abs(it - playheadUs) <= tol }
+        markers = if (near != null) markers - near else (markers + playheadUs).sorted()
+        confirmTick++
+        save()
+    }
+
+    fun removeMarker(us: Long) { markers = markers - us; save() }
+    fun clearMarkers() { markers = emptyList(); save() }
+
+    fun jumpMarker(forward: Boolean) {
+        val t = if (forward) markers.firstOrNull { it > playheadUs + 1000 } else markers.lastOrNull { it < playheadUs - 1000 }
+        t?.let { seek(it) }
+    }
+
+    // ---- freeze frame, save frame ---------------------------------------------------------------------------------
+
+    /** Busy making a freeze frame or saving a frame. */
+    var stillBusy by mutableStateOf(false)
+        private set
+
+    /**
+     * Freeze frame: the frame under the playhead held for [holdUs] as a picture clip, the clip split around it and what
+     * follows on its lane moved later. The held frame keeps the clip's place, grade, effects and key.
+     */
+    /**
+     * Freeze frame: the exact frame under the playhead (decoded from the original file at full size, not the proxy)
+     * becomes a still of [holdUs] placed right after the end of its clip on the same layer, carrying the clip's grade,
+     * place and size. What came after on that layer moves along to make room. The clip itself is left whole.
+     */
+    fun freezeFrame(holdUs: Long = 1_500_000L) {
+        val l = (selectedClipId?.let(::locate)?.takeIf { playheadUs >= it.clip.startUs && playheadUs < it.clip.endUs } ?: topVideoAt(playheadUs)) ?: return
+        val a = assets[l.clip.assetId]?.takeIf { !it.isAudio && !it.isImage } ?: return
+        if (l.trackId in lockedTracks || stillBusy) return
+        pause()
+        stillBusy = true
+        val app = getApplication<Application>()
+        val c = l.clip
+        val local = (playheadUs - c.startUs).coerceIn(0L, c.durationUs - 1)
+        val src = c.srcAt(local)
+        val path = originalOf(a)
+        viewModelScope.launch {
+            val img = withContext(Dispatchers.IO) {
+                runCatching {
+                    // The exact decoder first (full size, any format); if it cannot finish in a few seconds (some
+                    // decoders never hand the frame over), the system's own reader of the closest frame instead.
+                    val t0 = System.nanoTime()
+                    val deadline = t0 + 6_000_000_000L
+                    val g = ExactFrameGrabber(app)
+                    val exact = runCatching { try { g.grab(path, src, a.width, a.height) { System.nanoTime() > deadline } } finally { g.close() } }
+                        .onFailure { android.util.Log.w("Freeze", "exact grab failed", it) }.getOrNull()
+                    val bmp = exact ?: runCatching {
+                        val r = android.media.MediaMetadataRetriever()
+                        try {
+                            if (path.startsWith("content:") || path.startsWith("file:")) r.setDataSource(app, Uri.parse(path)) else r.setDataSource(path)
+                            r.getFrameAtTime(src, android.media.MediaMetadataRetriever.OPTION_CLOSEST)
+                        } finally { r.release() }
+                    }.onFailure { android.util.Log.w("Freeze", "retriever failed", it) }.getOrNull() ?: return@runCatching null
+                    val tGrab = System.nanoTime()
+                    val dir = File(app.filesDir, "frames").apply { mkdirs() }
+                    // JPEG at full quality: the frame came from 4:2:0 video, so nothing visible is lost, and it is
+                    // written in a fraction of the time a lossless PNG of a 4K frame takes (seconds, on a phone).
+                    val f = File(dir, "freeze-${System.currentTimeMillis()}.jpg")
+                    f.outputStream().buffered(1 shl 16).use { bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 100, it) }
+                    android.util.Log.i("Freeze", "grab ${(tGrab - t0) / 1_000_000} ms (${if (exact != null) "exact" else "retriever"}), write ${(System.nanoTime() - tGrab) / 1_000_000} ms, ${bmp.width}x${bmp.height}")
+                    MediaProbe.probe(app, Uri.fromFile(f))?.copy(name = "Freeze frame", dateMs = System.currentTimeMillis())
+                }.onFailure { android.util.Log.w("Freeze", "failed", it) }.getOrNull()
+            }
+            stillBusy = false
+            if (img == null) { tell("Couldn't freeze this frame"); return@launch }
+            val asset = img.copy(id = (assets.keys.maxOrNull() ?: 0) + 1)
+            assets = assets + (asset.id to asset)
+            val at = c.endUs
+            val frozen = c.copy(id = nextClipId++, assetId = asset.id, inUs = 0L, outUs = holdUs, startUs = at, speed = 1f, ramp = emptyList(), transition = null, animIn = null, animOut = null,
+                snd = c.snd.copy(muted = true), stab = null, cinema = null, keys = emptyList(), tf = c.tfAt(local))
+            val ts = tracks.map { t ->
+                if (t.id != l.trackId) t
+                else t.copy(clips = t.clips.map { x -> if (x.id != c.id && x.startUs >= c.endUs) x.copy(startUs = x.startUs + holdUs) else x } + frozen)
+            }
+            commit(ts)
+            selectedClipId = frozen.id
+            save()
+        }
+    }
+
+    /** Saves the frame under the playhead, as the export draws it (every layer, grade, text), to Pictures/Graden. */
+    fun saveFrame() {
+        if (stillBusy) return
+        pause()
+        stillBusy = true
+        val app = getApplication<Application>()
+        val us = playheadUs.coerceIn(0L, (tracks.maxOfOrNull { it.endUs } ?: 1L) - 1)
+        val proj = exportProject(ColorSpaces.REC709.name)
+        val w = meta.width; val h = meta.height
+        val name = meta.name.ifBlank { "Graden" }.replace(Regex("[^A-Za-z0-9 _-]"), "") + " " + timecode(us, meta.fps).replace(':', '.')
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    val comp = com.graden.editor.export.Compositor(app, proj, w, h)
+                    val bmp = try {
+                        check(comp.start(null))
+                        comp.render(us, 0L)
+                        val buf = java.nio.ByteBuffer.allocateDirect(w * h * 4).order(java.nio.ByteOrder.nativeOrder())
+                        comp.readFrame(buf)
+                        buf.position(0)
+                        val b = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+                        b.copyPixelsFromBuffer(buf)
+                        android.graphics.Bitmap.createBitmap(b, 0, 0, w, h, android.graphics.Matrix().apply { preScale(1f, -1f) }, false)
+                    } finally { comp.release() }
+                    val values = android.content.ContentValues().apply {
+                        put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, "$name.png")
+                        put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/png")
+                        put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, android.os.Environment.DIRECTORY_PICTURES + "/Graden")
+                    }
+                    val uri = app.contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("no media store")
+                    app.contentResolver.openOutputStream(uri)!!.use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+                    true
+                }.onFailure { android.util.Log.w("SaveFrame", "failed", it) }.getOrDefault(false)
+            }
+            stillBusy = false
+            tell(if (ok) "Frame saved to Pictures/Graden" else "Couldn't save the frame")
+        }
     }
 
     // ---- remove silence ----------------------------------------------------------------------------------------------
@@ -1695,7 +2034,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     var manualSaveTick by mutableIntStateOf(0)
         private set
 
-    private fun uiState() = UiState(playheadUs, _pxPerSec, _laneScale, _snap, mutedTracks, hiddenTracks, lockedTracks)
+    private fun uiState() = UiState(playheadUs, _pxPerSec, _laneScale, _snap, mutedTracks, hiddenTracks, lockedTracks, markers)
 
     /** Every edit is written straight away, in the background. */
     private fun save() {
@@ -2046,6 +2385,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         for (t in tracks) {
             if (only != null && t.id != only) continue
             val lp = layers[t.id] ?: continue
+            lp.rate = playRate
             lp.setVolume(if (t.id in mutedTracks) 0f else 1f)
             val clips = playClips(t)
             // Found by halving the lane's clips (they are in time order), not by walking through all of them.
@@ -2274,7 +2614,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             // Running: the timeline keeps its own steady time, from the display's frame clock. Every lane follows
             // it; a lane that slips is brought back on its own and can never hold up the playhead or the others.
-            playheadUs + dtUs.coerceAtMost(250_000L)
+            playheadUs + (dtUs.coerceAtMost(250_000L) * playRate).toLong()
         }.coerceAtMost(totalUs)
         if (playheadUs >= totalUs || playheadUs >= stopAtUs) {
             pause()
@@ -2359,11 +2699,23 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
      * nearby: the finger's own position is kept apart ([scrubRaw]), so the playhead lets go again as the finger moves
      * on, and the two never drift apart.
      */
+    /**
+     * A keyframe of the selected clip close to [us]: a light catch (a little wider than the magnet's, and on even with
+     * the magnet off) so the playhead can be stopped right on one, with a tick, to change or take it away.
+     */
+    private fun nearKeyframe(us: Long): Long? {
+        val c = motionClip() ?: return null
+        if (c.keys.isEmpty() || pxPerSec <= 0f) return null
+        val start = locate(c.id)?.startUs ?: return null
+        val reach = (snapPx * 1.6f / pxPerSec * 1e6f).toLong()
+        return c.keys.map { start + c.localOf(it) }.filter { it in start until start + c.durationUs }.minByOrNull { abs(it - us) }?.takeIf { abs(it - us) <= reach }
+    }
+
     fun scrubBy(deltaUs: Long, snap: Boolean = false): Boolean {
         val t0 = System.nanoTime()
         val raw = ((if (snap) scrubRaw else playheadUs) + deltaUs).coerceIn(0L, totalUs)
         scrubRaw = raw
-        val edge = if (snap) nearEdge(raw, null, withPlayhead = false)?.let { if (it == 0L || it > totalUs) null else it } else null
+        val edge = if (snap) (nearEdge(raw, null, withPlayhead = false)?.let { if (it == 0L || it > totalUs) null else it } ?: nearKeyframe(raw)) else null
         if (snap) guide(edge)
         val target = edge ?: raw
         val moved = target != playheadUs
@@ -2409,7 +2761,9 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val p = proxies[top.clip.assetId] ?: return false
         val aspect = assets[top.clip.assetId]?.let { it.width.toFloat() / it.height } ?: overlayAspect
         proxyActive = true
-        scrubShow(p, top.clip.srcAt((us - top.startUs).coerceIn(0L, top.clip.durationUs - 1)), aspect, top.clip.tf, top.clip)
+        val local = (us - top.startUs).coerceIn(0L, top.clip.durationUs - 1)
+        // Placed where its keyframes have it at this moment, exactly as the lane (and the export) draws it.
+        scrubShow(p, top.clip.srcAt(local), aspect, top.clip.tfAt(local), top.clip)
         return true
     }
 
@@ -2447,8 +2801,68 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         if (l.trackId !in lockedTracks) selectedClipId = l.clip.id
     }
 
+    /** The timeline's width in pixels, as laid out. */
+    var timelineW = 0f
+
+    /** 1 as the selected clip's edges are pointed out, fading to 0. */
+    var edgeFlash by mutableFloatStateOf(0f)
+        private set
+    private var edgeAnim: android.animation.ValueAnimator? = null
+
+    /**
+     * Trim on a picture: it has no in and out points of its own, its length is simply where its edges are. So the
+     * timeline glides until the whole clip is in view with both edges in reach, and they light up to be dragged.
+     */
+    fun showEdges() {
+        if (selectedClipId == null) selectAtPlayhead()
+        val l = selectedClipId?.let(::locate) ?: return
+        if (l.trackId in lockedTracks) { say("This layer is locked"); return }
+        pause()
+        actionClipId = null
+        cutMarksHidden = false
+        val pps0 = pxPerSec
+        val from = playheadUs
+        val to = l.startUs + l.clip.durationUs / 2
+        // Half the timeline for the clip, unless it already sits comfortably in view.
+        val w = l.clip.durationUs / 1e6f * pps0
+        val pps1 = if (timelineW > 0f && (w > timelineW * 0.6f || w < timelineW * 0.12f)) (timelineW * 0.5f / (l.clip.durationUs / 1e6f)).coerceIn(minPps, maxPps) else pps0
+        edgeAnim?.cancel()
+        edgeAnim = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 1500
+            addUpdateListener { a ->
+                val t = (a.currentPlayTime / 340f).coerceIn(0f, 1f).let { 1f - (1f - it) * (1f - it) * (1f - it) }
+                if (a.currentPlayTime < 400L) {
+                    pxPerSec = pps0 * Math.pow((pps1 / pps0).toDouble(), t.toDouble()).toFloat()
+                    playheadUs = (from + (to - from) * t).toLong()
+                }
+                edgeFlash = 1f - a.animatedFraction
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                private var landed = false
+                override fun onAnimationEnd(a: android.animation.Animator) { edgeFlash = 0f; if (!landed) { landed = true; syncLayers(true) } }
+            })
+            start()
+        }
+        main.postDelayed({ if (!isPlaying && !scrubbing) syncLayers(true) }, 420L)
+    }
+
+    /** How far the timeline zooms out and in (pixels per second), as it was laid out. */
+    var minPps = 0.1f
+    var maxPps = 2000f
+
+    /** The clip whose action bar is up (a second tap on the selected clip); shown only while it stays selected. */
+    var actionClipId by mutableStateOf<Long?>(null)
+        private set
+    val actionBar: Boolean get() = actionClipId != null && actionClipId == selectedClipId
+
+    /** First tap selects (white frame); a second tap on it brings up its action bar (accent frame); a third lets go. */
     fun tapClip(clipId: Long?) {
-        selectedClipId = if (clipId == null || clipId == selectedClipId) null else clipId
+        if (clipId != null && clipId == selectedClipId) {
+            if (actionClipId == clipId) { selectedClipId = null; actionClipId = null } else actionClipId = clipId
+        } else {
+            selectedClipId = clipId
+            actionClipId = null
+        }
         cutMarksHidden = false
     }
 
@@ -2479,7 +2893,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         trimProxy = proxies[a.id]
         trimProxy?.let {
             proxyActive = true
-            scrubShow(it, if (left) l.clip.inUs else l.clip.outUs - 1, a.width.toFloat() / a.height, l.clip.tf, l.clip)
+            scrubShow(it, if (left) l.clip.inUs else l.clip.outUs - 1, a.width.toFloat() / a.height, l.clip.tfAt(if (left) 0L else l.clip.durationUs - 1), l.clip)
         }
     }
 
@@ -2568,7 +2982,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     // ---- transitions and clip animations ---------------------------------------------
 
     enum class FxSlot { TRANSITION, IN, OUT }
-    class FxTarget(val clipId: Long, val slot: FxSlot)
+    data class FxTarget(val clipId: Long, val slot: FxSlot)
     /** [clips] says which clip each of the lane's two players is showing, when that is not simply the current one. */
     class LaneFx(val looks: Array<Look?>, val backdrop: androidx.compose.ui.graphics.Color?, val clips: Array<Clip?> = arrayOfNulls(2))
 
@@ -2606,6 +3020,9 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val room = if (t.slot == FxSlot.TRANSITION) minOf(c.durationUs, clipBefore(c)?.durationUs ?: c.durationUs) else c.durationUs / 2
         return room.coerceIn(100_000L, 5_000_000L)
     }
+
+    /** Between In and Out on the animation sheet, keeping what was done as part of the same visit. */
+    fun switchFxSlot(slot: FxSlot) { fxTarget = fxTarget?.copy(slot = slot) }
 
     fun openFx(clipId: Long, slot: FxSlot) {
         val l = locate(clipId) ?: return
@@ -2757,10 +3174,210 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         if (canvasBefore == null) canvasBefore = tracks
     }
 
-    /** Live change during a gesture; [canvasEditEnd] makes it one undo step. */
+    /** Where clip [c] sits at the playhead: its keyframes there, or its fixed place. */
+    fun shownTf(c: Clip): Tf = if (c.keys.isEmpty()) c.tf else c.tfAt(playheadUs - c.startUs)
+
+    /**
+     * Live change during a gesture; [canvasEditEnd] makes it one undo step. On a clip with keyframes, moving it sets the
+     * keyframe at the playhead (adding one there if there is none), as in every editor with keyframes.
+     */
     fun setTf(clipId: Long, tf: Tf) {
-        tracks = withClip(clipId) { listOf(it.copy(tf = tf)) }
+        tracks = withClip(clipId) { c ->
+            listOf(
+                if (c.keys.isEmpty()) c.copy(tf = tf)
+                else c.withKeyAt(playheadUs - c.startUs) { it.copy(x = tf.x, y = tf.y, scale = tf.scale, rot = tf.rot) }
+                    .copy(tf = c.tf.copy(cropL = tf.cropL, cropT = tf.cropT, cropR = tf.cropR, cropB = tf.cropB, flipH = tf.flipH, flipV = tf.flipV))
+            )
+        }
     }
+
+    // ---- keyframes and opacity ---------------------------------------
+
+    /** The picture clip the motion tools act on: the selected one. */
+    fun motionClip(): Clip? = selectedClipId?.let(::locate)?.clip?.takeIf { !it.isCaption && assets[it.assetId]?.isAudio == false }
+
+    private fun editMotion(live: Boolean = false, f: (Clip) -> Clip) {
+        val c = motionClip() ?: return
+        val l = locate(c.id) ?: return
+        if (l.trackId in lockedTracks) return
+        val ts = withClip(c.id) { listOf(f(it)) }
+        if (live) { if (canvasBefore == null) canvasBefore = tracks; tracks = ts } else commit(ts)
+    }
+
+    /** One undo step for a slider's whole drag. */
+    fun motionEditEnd() = canvasEditEnd()
+
+    /** The keyframe at the playhead on the selected clip, if there is one. */
+    fun keyHere(): Key? = motionClip()?.let { c -> if (playheadUs < c.startUs || playheadUs >= c.endUs) null else c.keyNear(c.srcAt(playheadUs - c.startUs)) }
+
+    /** Adds a keyframe at the playhead with what is shown there, or takes away the one that is there. */
+    fun toggleKey() {
+        val c = motionClip() ?: return
+        if (playheadUs < c.startUs || playheadUs >= c.endUs) seek(c.startUs)
+        val here = keyHere()
+        editMotion { cl ->
+            if (here == null) cl.withKeyAt(playheadUs - cl.startUs) { it }
+            else {
+                val rest = cl.keys.filter { it.srcUs != here.srcUs }
+                // The last keyframe gone: the clip keeps the place and opacity it had there.
+                if (rest.isEmpty()) cl.copy(keys = rest, tf = cl.tf.copy(x = here.x, y = here.y, scale = here.scale, rot = here.rot), opacity = here.opacity * cl.opacity)
+                else cl.copy(keys = rest)
+            }
+        }
+    }
+
+    /** Moves the playhead to the next (or previous) keyframe of the selected clip. */
+    fun jumpKey(forward: Boolean) {
+        val c = motionClip() ?: return
+        val times = c.keys.map { c.startUs + c.localOf(it) }.filter { it in c.startUs until c.endUs }
+        val t = if (forward) times.firstOrNull { it > playheadUs + 1000 } else times.lastOrNull { it < playheadUs - 1000 }
+        t?.let { pause(); seek(it) }
+    }
+
+    fun setKeyEase(ease: Int) {
+        val here = keyHere() ?: return
+        editMotion { c -> c.copy(keys = c.keys.map { if (it === here || it.srcUs == here.srcUs) it.copy(ease = ease) else it }) }
+    }
+
+    /**
+     * The two keyframes the playhead sits between on the selected clip (on a keyframe: the stretch after it, or before
+     * it on the last one), or null when there is no such stretch: what the Curve button works on.
+     */
+    fun curveSegment(): Pair<Key, Key>? {
+        val c = motionClip() ?: return null
+        if (c.keys.size < 2 || playheadUs < c.startUs || playheadUs >= c.endUs) return null
+        val local = playheadUs - c.startUs
+        val ks = c.keys
+        val tol = 20_000L
+        val i = ks.indexOfLast { c.localOf(it) <= local + tol }
+        return when {
+            i < 0 -> null
+            i < ks.size - 1 -> ks[i] to ks[i + 1]
+            abs(c.localOf(ks[i]) - local) <= tol -> ks[i - 1] to ks[i]
+            else -> null
+        }
+    }
+
+    /** The keyframe (by its source time) whose curve the Curve sheet is editing; null when the sheet is shut. */
+    var curveKeySrc by mutableStateOf<Long?>(null)
+        private set
+
+    fun openCurve() { canvasEditEnd(); curveKeySrc = curveSegment()?.first?.srcUs }
+
+    /** Shuts the Curve sheet: [keep] makes what was picked one undo step, else the curve goes back to how it was. */
+    fun closeCurve(keep: Boolean = true) {
+        if (isPlaying) pause()
+        if (keep) canvasEditEnd() else canvasBefore?.let { b -> canvasBefore = null; apply(b) }
+        curveKeySrc = null
+    }
+
+    /** The stretch the sheet is editing, as it is now; null once either end has gone. */
+    fun curveEditing(): Pair<Key, Key>? {
+        val src = curveKeySrc ?: return null
+        val c = motionClip() ?: return null
+        val i = c.keys.indexOfFirst { it.srcUs == src }
+        return if (i < 0 || i >= c.keys.size - 1) null else c.keys[i] to c.keys[i + 1]
+    }
+
+    /** Sets the edited stretch's curve (null: back to the keyframe's own); kept, as one undo step, when the sheet is closed with ✓. */
+    fun setCurve(k: KCurve?) {
+        val src = curveKeySrc ?: return
+        editMotion(live = true) { c -> c.copy(keys = c.keys.map { if (it.srcUs == src) it.copy(curve = k) else it }) }
+    }
+
+    /** The edited stretch on the timeline, as (start, end) times. */
+    fun curveSpan(): Pair<Long, Long>? {
+        val (a, b) = curveEditing() ?: return null
+        val c = motionClip() ?: return null
+        return (c.startUs + c.localOf(a)) to (c.startUs + c.localOf(b))
+    }
+
+    /** Plays the edited stretch once, keyframe to keyframe; pauses when playing. */
+    fun previewCurve(fromStart: Boolean = false) {
+        if (isPlaying) { pause(); if (!fromStart) return }
+        val (from, to) = curveSpan() ?: return
+        seek(if (!fromStart && playheadUs in from until to - 40_000L) playheadUs else from)
+        togglePlay()
+        stopAtUs = to
+    }
+
+    /** Puts the playhead at [t] (0..1) through the edited stretch. */
+    fun seekCurve(t: Float) {
+        val (from, to) = curveSpan() ?: return
+        if (isPlaying) pause()
+        seek(from + ((to - from) * t.coerceIn(0f, 1f)).toLong())
+    }
+
+    fun clearKeys() = editMotion { c -> c.copy(tf = c.tfAt(playheadUs - c.startUs), keys = emptyList()) }
+
+    /** A slow push in with a drift, from the clip's start to its end (photos: the Ken Burns look). */
+    fun kenBurns(zoomIn: Boolean) = editMotion { c ->
+        val a = c.srcAt(0L)
+        val b = c.srcAt((c.durationUs - 1).coerceAtLeast(0L))
+        val s0 = c.tf.scale * (if (zoomIn) 1f else 1.18f)
+        val s1 = c.tf.scale * (if (zoomIn) 1.18f else 1f)
+        c.copy(keys = listOf(Key(a, c.tf.x, c.tf.y, s0, c.tf.rot, 1f, Ease.SMOOTH), Key(b, c.tf.x + 0.03f, c.tf.y - 0.02f, s1, c.tf.rot, 1f, Ease.SMOOTH)))
+    }
+
+    /** Opacity: the keyframe's at the playhead when the clip has keyframes, else the whole clip's. */
+    fun setOpacity(v: Float, live: Boolean) = editMotion(live) { c ->
+        if (c.keys.isEmpty()) c.copy(opacity = v.coerceIn(0f, 1f)) else c.withKeyAt(playheadUs - c.startUs) { it.copy(opacity = v.coerceIn(0f, 1f)) }
+    }
+
+    // ---- blend ----------------------------------------------------------------------------------------------------
+
+    /** The clip whose Blend sheet is open; null when shut. */
+    var blendClipId by mutableStateOf<Long?>(null)
+        private set
+
+    fun openBlend() {
+        val c = motionClip() ?: return
+        canvasEditEnd()
+        pause()
+        if (playheadUs < c.startUs || playheadUs >= c.endUs) seek(c.startUs + c.durationUs / 2)
+        blendClipId = c.id
+    }
+
+    /** Shuts the sheet: [keep] makes the changes one undo step, else they are all taken back. */
+    fun closeBlend(keep: Boolean) {
+        if (keep) canvasEditEnd() else canvasBefore?.let { b -> canvasBefore = null; apply(b) }
+        blendClipId = null
+    }
+
+    /** The clip the sheet works on, as it is now. */
+    fun blendClip(): Clip? = blendClipId?.let(::locate)?.clip
+
+    /** Sets the mode, shown at once; kept (one undo step with the opacity) when the sheet is closed with ✓. */
+    fun setBlend(mode: Int) {
+        val id = blendClipId ?: return
+        if (locate(id)?.trackId in lockedTracks) return
+        val ts = withClip(id) { listOf(it.copy(blend = mode.coerceIn(0, Blend.COUNT - 1))) }
+        if (canvasBefore == null) canvasBefore = tracks
+        tracks = ts
+    }
+
+    /**
+     * What is under the clip at the playhead: the picture on the nearest lane below that shows one there (null: only
+     * the black canvas). The mode tiles mix the clip's frame with it.
+     */
+    fun blendBelow(): Clip? {
+        val id = blendClipId ?: return null
+        val l = locate(id) ?: return null
+        val at = playheadUs.coerceIn(l.clip.startUs, l.clip.endUs - 1)
+        val i = tracks.indexOfFirst { it.id == l.trackId }
+        for (j in i - 1 downTo 0) {
+            val t = tracks[j]
+            if (!t.pictures || t.id in hiddenTracks) continue
+            t.clipAt(at)?.takeIf { !it.isCaption }?.let { return it }
+        }
+        return null
+    }
+
+    /** The source time [c] shows at the playhead (its first frame if the playhead is outside it), for its tile picture. */
+    fun srcShown(c: Clip): Long = c.srcAt((playheadUs - c.startUs).coerceIn(0L, (c.durationUs - 1).coerceAtLeast(0L)))
+
+    fun shownOpacity(c: Clip): Float = if (c.keys.isEmpty()) c.opacity else c.opacityAt(playheadUs - c.startUs)
+
 
     fun canvasEditEnd() {
         val before = canvasBefore ?: return
@@ -2849,14 +3466,14 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
      * The clip being graded: the selected picture if the playhead is on it (so a lower layer can be graded too),
      * otherwise the picture on top at the playhead, as in Resolve.
      */
-    val gradeTarget: Located?
-        get() {
-            val sel = selectedClipId?.let(::locate)
-            if (sel != null && tracks.firstOrNull { it.id == sel.trackId }?.pictures == true &&
-                playheadUs >= sel.clip.startUs && playheadUs < sel.clip.endUs
-            ) return sel
-            return topVideoAt(playheadUs)
-        }
+    val gradeTarget: Located? by androidx.compose.runtime.derivedStateOf {
+        // Derived: while the playhead runs through one clip nothing that shows its grade is built again, frame after frame.
+        val sel = selectedClipId?.let(::locate)
+        if (sel != null && tracks.firstOrNull { it.id == sel.trackId }?.pictures == true &&
+            playheadUs >= sel.clip.startUs && playheadUs < sel.clip.endUs
+        ) sel
+        else topVideoAt(playheadUs)
+    }
 
     /** The picture on top at the playhead (the one the still and scrub frames stand in for). */
     val topClip: Clip? get() = topVideoAt(playheadUs)?.clip
@@ -2953,6 +3570,85 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         gradeEnd()
     }
 
+    // ---- copying grades, presets ---------------------------------------------------------
+
+    private val gradePrefs get() = getApplication<Application>().getSharedPreferences("grades", 0)
+
+    /** The grade copied last (kept across projects and restarts); null: none. */
+    var copiedGrade by mutableStateOf(runCatching { gradePrefs.getString("copied", null)?.let { Grade.fromJson(org.json.JSONObject(it)) } }.getOrNull())
+        private set
+
+    /** Saved grade presets, by name, newest first. */
+    var gradePresets by mutableStateOf(loadPresets())
+        private set
+
+    private fun loadPresets(): List<Pair<String, Grade>> = runCatching {
+        val a = org.json.JSONArray(getApplication<Application>().getSharedPreferences("grades", 0).getString("presets", "[]"))
+        (0 until a.length()).map { a.getJSONObject(it).let { o -> o.getString("n") to Grade.fromJson(o.getJSONObject("g")) } }
+    }.getOrDefault(emptyList())
+
+    private fun gradeSource(): Clip? = gradeTarget?.clip ?: selectedClipId?.let(::locate)?.clip
+
+    /** Which parts of [copiedGrade] were copied (see [GradeParts]); null: all of it. */
+    var copiedParts by mutableStateOf(gradePrefs.getString("copiedParts", null)?.split(',')?.toSet())
+        private set
+
+    /** The grade the part picker is choosing from; null: it is shut. */
+    var partsFrom by mutableStateOf<Grade?>(null)
+        private set
+    var partsRaw = false
+        private set
+
+    /** Opens the part picker on the clip being graded, or the selected one. */
+    fun openCopyParts() {
+        val c = gradeSource() ?: return
+        if (isPlaying) pause()
+        partsRaw = assets[c.assetId]?.isRaw == true
+        partsFrom = c.grade
+    }
+
+    fun closeCopyParts() { partsFrom = null }
+
+    /** Copies the grade: all of it, or only [parts]. */
+    fun copyGrade(parts: Set<String>? = null) {
+        val g = partsFrom?.takeIf { parts != null } ?: gradeSource()?.grade ?: return
+        copiedGrade = g
+        copiedParts = parts
+        gradePrefs.edit().putString("copied", g.toJson().toString()).apply { if (parts == null) remove("copiedParts") else putString("copiedParts", parts.joinToString(",")) }.apply()
+        tell(if (parts == null) "Grade copied" else "${parts.size} part${if (parts.size == 1) "" else "s"} copied")
+    }
+
+    /** Pastes the copied grade, or the copied parts of it, onto the clip being graded (and its group), or the selected clip. */
+    fun pasteGrade() {
+        val g = copiedGrade ?: return
+        val parts = copiedParts
+        if (gradeTarget != null) gradeOnce { GradeParts.apply(g, it, parts) }
+        else {
+            val c = selectedClipId?.let(::locate) ?: return
+            if (c.trackId in lockedTracks) return
+            commit(withClip(c.clip.id) { listOf(it.copy(grade = GradeParts.apply(g, it.grade, parts))) })
+        }
+        tell(if (parts == null) "Grade pasted" else "${parts.size} part${if (parts.size == 1) "" else "s"} pasted")
+    }
+
+    /** Every picture clip gets this clip's grade. */
+    fun gradeToAll() {
+        val g = gradeSource()?.grade ?: return
+        commit(tracks.map { t -> if (!t.pictures || t.id in lockedTracks) t else t.copy(clips = t.clips.map { it.copy(grade = g) }) })
+        tell("Grade applied to every clip")
+    }
+
+    fun saveGradePreset(name: String) {
+        val g = gradeSource()?.grade ?: return
+        gradePresets = (listOf(name.ifBlank { "Look ${gradePresets.size + 1}" } to g) + gradePresets.filter { it.first != name }).take(40)
+        gradePrefs.edit().putString("presets", org.json.JSONArray().apply { gradePresets.forEach { (n, gr) -> put(org.json.JSONObject().put("n", n).put("g", gr.toJson())) } }.toString()).apply()
+    }
+
+    fun deleteGradePreset(name: String) {
+        gradePresets = gradePresets.filter { it.first != name }
+        gradePrefs.edit().putString("presets", org.json.JSONArray().apply { gradePresets.forEach { (n, gr) -> put(org.json.JSONObject().put("n", n).put("g", gr.toJson())) } }.toString()).apply()
+    }
+
     /** Moves the playhead into [clipId] (from the Color page's timeline), so it becomes the clip being graded. */
     fun gradeClip(clipId: Long) {
         val l = locate(clipId) ?: return
@@ -2970,6 +3666,9 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     /** A short message for the screen to show once, with a counter so the same text can show again. */
     var notice by mutableStateOf<Pair<Int, String>?>(null)
         private set
+    /** A short note to the user. */
+    fun say(text: String) = tell(text)
+
     private fun tell(text: String) {
         notice = (notice?.first ?: 0) + 1 to text
     }
@@ -3068,7 +3767,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         // The same formula works both ways round.
         val ni = (rev.revOutUs - c.outUs).coerceIn(lo, hi)
         val no = (rev.revOutUs - c.inUs).coerceIn(lo, hi).coerceAtLeast(ni + MIN_CLIP_US)
-        return c.copy(assetId = to.id, inUs = ni, outUs = no)
+        return c.copy(assetId = to.id, inUs = ni, outUs = no, beats = c.beats.map { rev.revOutUs - it }.filter { it >= 0L }.sorted())
     }
 
     // ---- sound -----------------------------------------------------------------------
@@ -3473,7 +4172,6 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
-
     private fun cinemaUi(f: () -> Unit) { main.post(f) }
 
     fun cancelCinema() { cinemaStop?.set(true) }
@@ -3960,6 +4658,30 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         tell("$made captions on ${lane.name}")
     }
 
+    /** Puts a subtitle file's lines (.srt, .vtt, .ass) on a new caption layer, at their own times. */
+    fun importSubtitles(uri: Uri) {
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val lines = withContext(Dispatchers.IO) {
+                runCatching { app.contentResolver.openInputStream(uri)!!.use { String(it.readBytes(), Charsets.UTF_8) }.let(Subtitles::parse) }.getOrDefault(emptyList())
+            }
+            if (lines.isEmpty()) { tell("No subtitles found in that file"); return@launch }
+            placeCaptions(null, lines.map { Triple(it.startUs, it.endUs, Cue(it.startUs, it.endUs, it.text, Cue.SPEECH)) })
+        }
+    }
+
+    /** Writes the texts on the timeline into [uri] as SubRip. */
+    fun exportSubtitles(uri: Uri) {
+        val app = getApplication<Application>()
+        val text = Subtitles.srt(tracks, hiddenTracks)
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) { runCatching { app.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(text.toByteArray()) } }.isSuccess }
+            tell(if (ok) "Subtitles saved" else "Couldn't save the subtitles")
+        }
+    }
+
+    val hasTexts: Boolean get() = tracks.any { t -> t.captions && t.clips.isNotEmpty() }
+
     /** The caption whose words are being edited (null: none). */
     var captionEditFor by mutableStateOf<Long?>(null)
 
@@ -4067,8 +4789,41 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     /** True when the trim page changes the clip's length by its speed rather than by cutting it. */
     var trimBySpeed by mutableStateOf(false)
 
-    /** The selection's length on the timeline at the speed being set. */
-    val trimLengthUs: Long get() = ((trimOut - trimIn) / trimSpeed).toLong()
+    /** The speed curve being set on the trim page (see [Ramp]); empty: one speed, [trimSpeed]. */
+    var trimRamp by mutableStateOf<List<Float>>(emptyList())
+        private set
+    /** The Speed side shows the curve editor rather than the single speed. */
+    var trimCurveMode by mutableStateOf(false)
+
+    /** The selection's length on the timeline at the speed (or curve) being set. */
+    val trimLengthUs: Long get() = if (trimRamp.isEmpty()) ((trimOut - trimIn) / trimSpeed).toLong() else Ramp.table(trimRamp, (trimOut - trimIn).coerceAtLeast(1L)).last().toLong()
+
+    /** The average speed: the single speed, or what the curve comes to over the whole clip. */
+    val trimAvgSpeed: Float get() = if (trimRamp.isEmpty()) trimSpeed else ((trimOut - trimIn).toFloat() / trimLengthUs.coerceAtLeast(1L)).coerceIn(0.1f, 10f)
+
+    /** Sets the curve (empty: back to the single speed). The clip's start stays; on a free lane its end moves. */
+    fun shapeTrimRamp(r: List<Float>) {
+        trimRamp = r
+        if (r.isEmpty()) trimSpeed = trimSpeed.coerceIn(0.1f, 10f)
+    }
+
+    /** The speed of the clip at source time [src] on the trim page. */
+    fun trimSpeedAtSrc(src: Long): Float =
+        if (trimRamp.isEmpty()) trimSpeed else Ramp.speedAtSrc(trimRamp, (src - trimIn).toFloat() / (trimOut - trimIn).coerceAtLeast(1L))
+
+    /** Timeline time inside the clip (from its start) of source time [src], with the curve. */
+    fun trimLocalOf(src: Long): Long =
+        if (trimRamp.isEmpty()) ((src - trimIn) / trimSpeed).toLong() else Ramp.localOf(trimRamp, (trimOut - trimIn).coerceAtLeast(1L), src - trimIn)
+
+    /** Source time at timeline time [local] inside the clip (from its start), with the curve. */
+    fun trimSrcOfLocal(local: Long): Long =
+        if (trimRamp.isEmpty()) trimIn + (local * trimSpeed).toLong() else trimIn + Ramp.srcOf(trimRamp, (trimOut - trimIn).coerceAtLeast(1L), local)
+
+    /** The clip as the trim page has it now. */
+    private fun trimmedClip(t: TrimSession): Clip = t.orig.copy(
+        inUs = trimIn, outUs = trimOut, speed = trimAvgSpeed, ramp = if (Ramp.isFlat(trimRamp)) emptyList() else trimRamp,
+        startUs = if (t.onV0) t.orig.startUs else trimStartUs,
+    )
 
     /** Where the clip starts on the timeline while it is being trimmed (a left edge pulled on a free lane moves it). */
     var trimStartUs by mutableLongStateOf(0L)
@@ -4096,7 +4851,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun trimLaneNow(): List<Clip> {
         val t = trimSession ?: return emptyList()
-        val me = t.orig.copy(inUs = trimIn, outUs = trimOut, speed = trimSpeed, startUs = if (t.onV0) t.orig.startUs else trimStartUs)
+        val me = trimmedClip(t)
         val lane = tracks.first { it.id == t.trackId }.clips.filter { it.id != me.id }
         if (t.onV0) return pack((lane.filter { it.startUs < t.orig.startUs } + me + lane.filter { it.startUs > t.orig.startUs }).sortedBy { if (it.id == me.id) t.orig.startUs else it.startUs })
         var floor = me.endUs
@@ -4124,6 +4879,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     fun changeTrimSpeed(v: Float) {
         val t = trimSession ?: return
         val floor = (trimOut - trimIn).toFloat() / roomRight(t)
+        trimRamp = emptyList()
         trimSpeed = v.coerceIn(maxOf(0.1f, floor), 10f)
     }
 
@@ -4135,21 +4891,33 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val t = trimSession ?: return
         val end = trimEndUs
         val len = lenUs.coerceIn(MIN_CLIP_US, if (fromLeft) roomLeft(t) else roomRight(t))
-        trimSpeed = ((trimOut - trimIn).toFloat() / len).coerceIn(0.1f, 10f)
+        if (trimRamp.isNotEmpty()) {
+            // A curve keeps its shape and is scaled as a whole to the new length.
+            val k = trimLengthUs.toFloat() / len
+            trimRamp = Ramp.free(Ramp.points(trimRamp).map { it.first to it.second * k })
+        } else trimSpeed = ((trimOut - trimIn).toFloat() / len).let {
+            // Back at its own length, to within half a frame: exactly 1×, not a hair off it.
+            if (abs(trimOut - trimIn - len) <= trimFrameUs() / 2) 1f else it.coerceIn(0.1f, 10f)
+        }
         if (fromLeft && !t.onV0) trimStartUs = end - trimLengthUs
     }
 
     /** The trim page's own player: the whole source, unclipped, so frames outside the clip can be reached. */
-    val trimPlayer: ExoPlayer by lazy {
+    private val trimPlayerLazy = lazy {
         ExoPlayer.Builder(getApplication()).build().apply {
             setSeekParameters(SeekParameters.EXACT)
             addListener(object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     if (!isPlaying && trimPlaying && playbackState == Player.STATE_ENDED) trimPlaying = false
                 }
+                override fun onRenderedFirstFrame() { trimShown = true }
+                override fun onPlaybackStateChanged(state: Int) {
+                    if (state == Player.STATE_READY && trimSeekWanted && !trimPlaying) trimSeek(trimPos, fast = true)
+                }
             })
         }
     }
+    val trimPlayer: ExoPlayer by trimPlayerLazy
 
     /** The source's frame length, for snapping and nudging. */
     fun trimFrameUs(): Long = (1_000_000f / (trimSession?.asset?.fps ?: fps).coerceAtLeast(1f)).toLong()
@@ -4159,7 +4927,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     // Steps taken on the trim page can be undone and redone there without touching anything else. When the page
     // closes with Done, all of them together become a single step of the main undo.
 
-    private data class TrimSnap(val tracks: List<Track>, val clipId: Long, val inUs: Long, val outUs: Long, val speed: Float, val startUs: Long)
+    private data class TrimSnap(val tracks: List<Track>, val clipId: Long, val inUs: Long, val outUs: Long, val speed: Float, val startUs: Long, val ramp: List<Float>)
 
     private val trimHistory = ArrayList<TrimSnap>()
     private var trimAt = 0
@@ -4170,7 +4938,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun trimSnap(): TrimSnap? {
         val t = trimSession ?: return null
-        return TrimSnap(tracks, t.orig.id, trimIn, trimOut, trimSpeed, trimStartUs)
+        return TrimSnap(tracks, t.orig.id, trimIn, trimOut, trimSpeed, trimStartUs, trimRamp)
     }
 
     private fun trimHistoryChanged() {
@@ -4213,6 +4981,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         trimIn = s.inUs
         trimOut = s.outUs
         trimSpeed = s.speed
+        trimRamp = s.ramp
         trimStartUs = s.startUs
         trimSeek(trimIn)
         trimHistoryChanged()
@@ -4230,6 +4999,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         pause()
         trimBeforeAll = tracks
         startTrimOn(l, a)
+        // At the moment the editor was on, if that is in the clip.
+        if (playheadUs > l.startUs && playheadUs < l.startUs + l.clip.durationUs) trimSeek(l.clip.srcAt(playheadUs - l.startUs).coerceIn(trimIn, trimOut - 1))
         trimHistory.clear()
         trimAt = 0
         trimSnap()?.let { trimHistory += it }
@@ -4248,8 +5019,11 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         trimPos = l.clip.inUs
         trimPlaying = false
         trimSpeed = l.clip.speed
+        trimRamp = l.clip.ramp
+        trimCurveMode = l.clip.ramp.isNotEmpty()
         // The playback proxy is used where there is one: it seeks quickly, with the same timestamps as the original.
         val src = playProxies[a.id]?.let { Uri.fromFile(File(it)).toString() } ?: originalOf(a)
+        trimShown = false
         trimPlayer.volume = 1f
         trimPlayer.setMediaItem(MediaItem.fromUri(src), trimIn / 1000L)
         trimPlayer.prepare()
@@ -4284,23 +5058,35 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         return true
     }
 
-    /** Moves the trim page to clip [id] on the same lane (a tap on it in the strip). */
-    fun trimSwitchTo(id: Long): Boolean {
+    /** Moves the trim page to clip [id], on any lane (a tap on it), its playhead at timeline time [atUs]. */
+    fun trimSwitchTo(id: Long, atUs: Long? = null): Boolean {
         val t = trimSession ?: return false
-        if (id == t.orig.id) return false
+        if (id == t.orig.id || !canTrim(id)) return false
         stageTrim()
-        val l = locate(id)?.takeIf { it.trackId == t.trackId } ?: return false
-        val a = assets[l.clip.assetId]?.takeIf { !it.isImage } ?: return false
+        val l = locate(id) ?: return false
+        val a = assets[l.clip.assetId] ?: return false
         selectedClipId = id
         startTrimOn(l, a)
+        if (atUs != null) trimSeek(l.clip.srcAt((atUs - l.startUs).coerceIn(0L, l.clip.durationUs)).coerceIn(trimIn, trimOut - 1))
         trimMark()
         return true
+    }
+
+    /** True for a clip with something to trim (not a picture or a text), on a lane that is not locked. */
+    fun canTrim(id: Long): Boolean = locate(id)?.let { l -> l.trackId !in lockedTracks && assets[l.clip.assetId]?.isImage == false } == true
+
+    /** Every time the magnet knows apart from the lane being trimmed: the other lanes' cuts, beats and flags. */
+    fun trimCatches(): LongArray {
+        val t = trimSession ?: return LongArray(0)
+        val out = ArrayList<Long>(markers)
+        for (tr in tracks) for (c in tr.clips) { if (tr.id != t.trackId) { out += c.startUs; out += c.endUs }; if (c.id != t.orig.id) out += c.beatTimes }
+        return out.toLongArray()
     }
 
     /** Writes the trim being made (and anything it pushed) into the project, without an undo step of its own. */
     private fun stageTrim() {
         val t = trimSession ?: return
-        val updated = t.orig.copy(inUs = trimIn, outUs = trimOut, speed = trimSpeed, startUs = if (t.onV0) t.orig.startUs else trimStartUs)
+        val updated = trimmedClip(t)
         if (updated == t.orig) return
         val lane = trimLaneNow()
         var ts = tracks.map { tr -> if (tr.id == t.trackId) tr.copy(clips = lane) else tr }
@@ -4317,7 +5103,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     fun setTrimIn(us: Long, preview: Boolean = true, snap: Boolean = true) {
         val t = trimSession ?: return
         val end = trimEndUs
-        val maxSrcLen = (minOf(roomLeft(t), unlimited) * trimSpeed).toLong().coerceAtLeast(0L)
+        val maxSrcLen = (minOf(roomLeft(t), unlimited) * trimAvgSpeed).toLong().coerceAtLeast(0L)
         val v = if (snap) snapFrame(us) else us
         trimIn = v.coerceIn(maxOf(0L, trimOut - maxSrcLen), trimOut - MIN_CLIP_US)
         // On a free lane the right edge stays where it is and the start moves.
@@ -4327,7 +5113,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setTrimOut(us: Long, preview: Boolean = true, snap: Boolean = true) {
         val t = trimSession ?: return
-        val maxSrcLen = (minOf(roomRight(t), unlimited) * trimSpeed).toLong()
+        val maxSrcLen = (minOf(roomRight(t), unlimited) * trimAvgSpeed).toLong()
         val v = if (snap) snapFrame(us) else us
         trimOut = v.coerceIn(trimIn + MIN_CLIP_US, minOf(t.asset.durationUs, trimIn + maxSrcLen))
         if (preview) trimSeek(trimOut - trimFrameUs(), fast = true)
@@ -4341,7 +5127,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         // [d] is timeline length; at this speed it takes d × speed of the source.
-        val len = (minOf(d, roomRight(t)) * trimSpeed).toLong().coerceIn(MIN_CLIP_US, t.asset.durationUs)
+        val len = (minOf(d, roomRight(t)) * trimAvgSpeed).toLong().coerceIn(MIN_CLIP_US, t.asset.durationUs)
         var inUs = trimIn
         if (inUs + len > t.asset.durationUs) inUs = t.asset.durationUs - len
         trimIn = inUs
@@ -4352,17 +5138,64 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     fun resetTrim() {
         val t = trimSession ?: return
         trimSpeed = 1f
+        trimRamp = emptyList()
         trimIn = 0L
         trimOut = minOf(t.asset.durationUs, roomRight(t))
         trimSeek(trimIn)
     }
 
-    /** Shows source time [us]. [fast] lands on the nearest keyframe, for keeping up with a moving finger. */
+    /**
+     * Shows source time [us]. [fast], while a finger moves: the next frame is asked for only once the last has arrived,
+     * so the picture keeps up with the finger instead of falling behind a queue of seeks.
+     */
     fun trimSeek(us: Long, fast: Boolean = false) {
         val t = trimSession ?: return
         trimPos = us.coerceIn(0L, t.asset.durationUs)
-        trimPlayer.setSeekParameters(if (fast) SeekParameters.CLOSEST_SYNC else SeekParameters.EXACT)
+        if (fast && trimPlayer.playbackState == Player.STATE_BUFFERING) { trimSeekWanted = true; return }
+        trimSeekWanted = false
+        // The proxy is quick to seek exactly; a full-size file lands on its nearest keyframe while moving.
+        trimPlayer.setSeekParameters(if (fast && playProxies[t.asset.id] == null) SeekParameters.CLOSEST_SYNC else SeekParameters.EXACT)
         trimPlayer.seekTo(trimPos / 1000L)
+    }
+    private var trimSeekWanted = false
+    private var trimShown = false
+
+    /** If the page's picture still has nothing on it (its view came after the frame did), the frame is drawn again. */
+    fun trimWake() {
+        if (trimSession == null || trimShown || trimPlaying) return
+        // A seek to the very place it is at does nothing, so a hair beside it.
+        trimPlayer.seekTo(trimPos / 1000L + 1L)
+    }
+
+    /** Moves the trim page's playhead by whole frames, within the clip. */
+    fun trimStep(frames: Int) {
+        if (trimSession == null) return
+        if (trimPlaying) trimTogglePlay()
+        val f = trimFrameUs()
+        trimSeek((trimPos + f / 2 + frames * f).let { it - it % f }.coerceIn(trimIn, maxOf(trimIn, trimOut - f)))
+    }
+
+    /** The clip starts (or ends) at the playhead. */
+    fun trimStartHere() { if (trimPos > trimIn && trimPos < trimOut) { setTrimIn(trimPos); trimSettle(); trimMark() } }
+    fun trimEndHere() { if (trimPos > trimIn && trimPos < trimOut) { val at = trimPos; setTrimOut(at); trimSeek(minOf(at, trimOut)); trimMark() } }
+
+    /** True where the trim page can cut the clip in two. */
+    val canTrimSplit: Boolean get() = trimSession != null && trimLocalOf(trimPos) >= MIN_CLIP_US && trimLocalOf(trimPos) <= trimLengthUs - MIN_CLIP_US
+
+    /** Cuts the clip in two at the playhead and goes on with the right piece; one step of the page's undo. */
+    fun trimSplit() {
+        if (!canTrimSplit) return
+        val t = trimSession ?: return
+        val src = trimPos
+        stageTrim()
+        val c = locate(t.orig.id)?.clip ?: return
+        val (left, right) = halves(c, c.localOfSrc(src).coerceIn(MIN_CLIP_US, c.durationUs - MIN_CLIP_US))
+        tracks = normalize(withClip(c.id) { listOf(left, right) })
+        val l = locate(right.id) ?: return
+        selectedClipId = right.id
+        startTrimOn(l, t.asset)
+        trimMark()
+        confirmTick++
     }
 
     /** After a drag: the exact frame. */
@@ -4375,7 +5208,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         if (trimPos < trimIn || trimPos >= trimOut - trimFrameUs()) trimSeek(trimIn)
-        trimPlayer.playbackParameters = androidx.media3.common.PlaybackParameters(trimSpeed)
+        trimPlayer.playbackParameters = androidx.media3.common.PlaybackParameters(trimSpeedAtSrc(trimPos))
         trimPlayer.play()
         trimPlaying = true
     }
@@ -4384,6 +5217,11 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     fun trimTick() {
         if (!trimPlaying) return
         trimPos = trimPlayer.currentPosition * 1000L
+        // Along a curve the player's speed follows it, changed only when it has moved enough to matter.
+        if (trimRamp.isNotEmpty()) {
+            val want = trimSpeedAtSrc(trimPos)
+            if (kotlin.math.abs(want - trimPlayer.playbackParameters.speed) > want * 0.015f) trimPlayer.playbackParameters = androidx.media3.common.PlaybackParameters(want)
+        }
         if (trimPos >= trimOut) {
             trimPlayer.pause()
             trimPlaying = false

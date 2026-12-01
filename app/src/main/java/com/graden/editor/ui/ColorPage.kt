@@ -14,6 +14,9 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -176,23 +179,23 @@ private const val SLOP_DP = 10f
 
 @Composable
 fun ColorTopBar(vm: EditorViewModel) {
-    BackHandler { vm.closeColor() }
+    BackHandler(vm.colorOpen) { vm.closeColor() }
     val target = vm.gradeTarget
     val name = target?.let { vm.assets[it.clip.assetId]?.name } ?: "No clip under the playhead"
-    // In a narrow panel (a phone on its side) the buttons get a little smaller, and if even then the title has no room
-    // it steps aside (the clip's colour space is also on the Colour space card below): it never wraps letter by letter.
+    // In a narrow panel (a phone, a phone on its side) the title steps aside (the clip's colour space is on the Colour
+    // space card below too): it never wraps letter by letter. Narrower still, the buttons get a little smaller.
     androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) {
-    val narrow = maxWidth < 460.dp
-    val titled = maxWidth >= 380.dp
-    CompositionLocalProvider(LocalIconBox provides if (narrow) 34.dp else 38.dp) {
+    val narrow = maxWidth < 350.dp
+    val titled = maxWidth >= 440.dp
+    val key = if (narrow) 29.dp else 32.dp
     Row(
-        Modifier.fillMaxWidth().height(50.dp).padding(horizontal = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        Modifier.fillMaxWidth().height(52.dp).padding(horizontal = if (narrow) 6.dp else 8.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (narrow) 5.dp else 8.dp),
     ) {
-        RoundIcon(Lucide.X, "Close") { vm.closeColor() }
+        BarKey(Lucide.X, "Close") { vm.closeColor() }
         var picking by remember { mutableStateOf(false) }
         if (!titled) Spacer(Modifier.weight(1f))
-        if (titled) Column(Modifier.weight(1f).padding(start = 4.dp)) {
+        if (titled) Column(Modifier.weight(1f).padding(start = 2.dp)) {
             Text("Color", color = Palette.Accent, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false,
                 overflow = androidx.compose.ui.text.style.TextOverflow.Clip)
             // What the clip was shot in: tap to set a camera log by hand.
@@ -207,34 +210,139 @@ fun ColorTopBar(vm: EditorViewModel) {
             )
         }
         if (picking && target != null) InputSpaceDialog(vm, target.clip) { picking = false }
-        RoundIcon(Lucide.Undo, "Undo", enabled = vm.canUndo) { vm.undo() }
-        RoundIcon(Lucide.Redo, "Redo", enabled = vm.canRedo) { vm.redo() }
-        // Bypass: the picture ungraded, held as long as it is on.
-        RoundIcon(if (vm.colorBypass) Lucide.EyeOff else Lucide.Eye, "Bypass", tint = if (vm.colorBypass) Palette.Accent else Ink) {
-            vm.colorBypass = !vm.colorBypass
+        BarGroup {
+            // Bypass: the picture ungraded, held as long as it is on.
+            GroupKey(if (vm.colorBypass) Lucide.EyeOff else Lucide.Eye, "Bypass", key, lit = vm.colorBypass) { vm.colorBypass = !vm.colorBypass }
+            // Before/after wipe across the picture.
+            GroupKey(Lucide.SplitView, "Compare before and after", key, lit = vm.wipe >= 0f) { vm.wipe = if (vm.wipe >= 0f) -1f else 0.5f }
+            GroupKey(Lucide.RotateCcw, "Reset grade", key, enabled = target?.clip?.grade?.isIdentity == false) { vm.gradeOnce { Grade() } }
         }
-        // Before/after wipe across the picture.
-        RoundIcon(Lucide.SplitView, "Compare before and after", tint = if (vm.wipe >= 0f) Palette.Accent else Ink) {
-            vm.wipe = if (vm.wipe >= 0f) -1f else 0.5f
-        }
-        RoundIcon(Lucide.RotateCcw, "Reset grade", enabled = target?.clip?.grade?.isIdentity == false) { vm.gradeOnce { Grade() } }
-        Spacer(Modifier.width(4.dp))
-        Box(
-            Modifier.clip(RoundedCornerShape(50)).background(Palette.Accent).clickable { vm.closeColor() }
-                .padding(horizontal = if (narrow) 11.dp else 14.dp, vertical = 7.dp),
-        ) { Text("Done", color = Color.Black, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false) }
-    }
+        GradeMenu(vm)
+        DoneKey(narrow) { vm.closeColor() }
     }
     }
 }
 
-/** The size of the round icon buttons in the Color top bar (smaller in a narrow panel). */
-private val LocalIconBox = androidx.compose.runtime.staticCompositionLocalOf { 38.dp }
+/**
+ * Copy, paste, apply to all, and saved looks, from the Color top bar: a card that grows out of its button. The three
+ * actions are tiles along its top; the looks are listed under them;
+ * saving one turns the card to its name.
+ */
+@Composable
+private fun GradeMenu(vm: EditorViewModel) {
+    var open by remember { mutableStateOf(false) }
+    // 0: the menu, 1: naming a look, 2: what to copy.
+    var page by remember { mutableIntStateOf(0) }
+    Box {
+        BarKey(Lucide.MoreVertical, "Grade menu", lit = open) { page = 0; open = true }
+        KPopover(open, { open = false }, width = 292.dp) {
+            androidx.compose.animation.AnimatedContent(
+                page,
+                transitionSpec = {
+                    val d = if (targetState > 0) 1 else -1
+                    (androidx.compose.animation.slideInHorizontally(spring(0.9f, 480f)) { it / 3 * d } + androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(160)))
+                        .togetherWith(androidx.compose.animation.slideOutHorizontally(spring(0.9f, 480f)) { -it / 3 * d } + androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(110)))
+                        .using(androidx.compose.animation.SizeTransform(clip = true))
+                },
+                label = "grade menu",
+            ) { at ->
+                if (at == 1) SaveLook(vm, onBack = { page = 0 }, onSaved = { page = 0 })
+                else if (at == 2) Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 8.dp)) {
+                        KIconButton(Lucide.X, "Back", { page = 0 }, size = 34.dp)
+                        Text("Copy grade", color = Kit.Text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 10.dp))
+                    }
+                    CopyChoices(Modifier, onAll = { open = false; vm.copyGrade() }, onParts = { open = false; vm.openCopyParts() })
+                } else Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        GradeTile(Lucide.Copy, "Copy", "all or parts", Modifier.weight(1f)) { page = 2 }
+                        GradeTile(Lucide.Palette, "Paste", vm.copiedParts?.takeIf { vm.copiedGrade != null }?.let { "${it.size} part${if (it.size == 1) "" else "s"}" } ?: if (vm.copiedGrade != null) "whole grade" else "none copied", Modifier.weight(1f), enabled = vm.copiedGrade != null) { vm.pasteGrade(); open = false }
+                        GradeTile(Lucide.Film, "Apply", "to all clips", Modifier.weight(1f)) { vm.gradeToAll(); open = false }
+                    }
+                    Row(Modifier.fillMaxWidth().padding(start = 4.dp, top = 14.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Looks", color = Kit.Text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                        if (vm.gradePresets.isNotEmpty()) Text("${vm.gradePresets.size}", color = Kit.Faint, fontSize = 12.sp, modifier = Modifier.padding(end = 4.dp))
+                    }
+                    Column(Modifier.fillMaxWidth().heightIn(max = 208.dp).clip(RoundedCornerShape(14.dp)).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        for ((n, g) in vm.gradePresets) Row(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Color(0x12FFFFFF)).clickable { vm.gradeOnce { g }; open = false }
+                                .padding(start = 8.dp, top = 6.dp, bottom = 6.dp, end = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(Kit.AccentSoft), contentAlignment = Alignment.Center) {
+                                Icon(Lucide.Sparkles, null, tint = Kit.Accent, modifier = Modifier.size(17.dp))
+                            }
+                            Text(n, color = Kit.Text, fontSize = 14.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 10.dp))
+                            Box(Modifier.size(36.dp).clip(CircleShape).clickable { vm.deleteGradePreset(n) }, contentAlignment = Alignment.Center) {
+                                Icon(Lucide.Trash, "Remove look", tint = Kit.Faint, modifier = Modifier.size(15.dp))
+                            }
+                        }
+                        if (vm.gradePresets.isEmpty()) Text("Save a grade you like and use it on any clip, in any project.", color = Kit.Dim, fontSize = 12.sp, lineHeight = 16.sp,
+                            modifier = Modifier.padding(start = 4.dp, end = 4.dp, bottom = 2.dp))
+                    }
+                    Row(
+                        Modifier.padding(top = 10.dp).fillMaxWidth().height(44.dp).raised(RoundedCornerShape(14.dp)).clickable { page = 1 },
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center,
+                    ) {
+                        Icon(Lucide.Plus, null, tint = Kit.Accent, modifier = Modifier.size(17.dp))
+                        Text("Save as look", color = Kit.Text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 8.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** One action of the grade card: a raised tile with its icon, its name and what it acts on. */
+@Composable
+private fun GradeTile(icon: ImageVector, label: String, note: String, modifier: Modifier, enabled: Boolean = true, onClick: () -> Unit) {
+    Column(
+        modifier.graphicsLayer { alpha = if (enabled) 1f else 0.4f }.raised(RoundedCornerShape(16.dp)).clickable(enabled = enabled, onClick = onClick).padding(vertical = 11.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Icon(icon, null, tint = Kit.Accent, modifier = Modifier.size(20.dp))
+        Text(label, color = Kit.Text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.padding(top = 6.dp))
+        Text(note, color = Kit.Dim, fontSize = 10.sp, lineHeight = 12.sp, maxLines = 1, softWrap = false)
+    }
+}
+
+/** Naming a look: typed right in the card. */
+@Composable
+private fun SaveLook(vm: EditorViewModel, onBack: () -> Unit, onSaved: () -> Unit) {
+    val hint = "Look ${vm.gradePresets.size + 1}"
+    var name by remember { mutableStateOf("") }
+    val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+    LaunchedEffect(Unit) { kotlinx.coroutines.delay(180); runCatching { focus.requestFocus() } }
+    val save = { vm.saveGradePreset(name.trim()); onSaved() }
+    Column(Modifier.fillMaxWidth().padding(12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            KIconButton(Lucide.X, "Back", onBack, size = 34.dp)
+            Text("Save as look", color = Kit.Text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 10.dp))
+        }
+        Box(
+            Modifier.padding(top = 12.dp).fillMaxWidth().height(48.dp).clip(RoundedCornerShape(14.dp)).background(Color(0xFF111217)).border(1.dp, Color(0x2EFFFFFF), RoundedCornerShape(14.dp))
+                .padding(horizontal = 14.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            if (name.isEmpty()) Text(hint, color = Kit.Faint, fontSize = 15.sp)
+            androidx.compose.foundation.text.BasicTextField(
+                name, { name = it.take(40) }, singleLine = true, textStyle = androidx.compose.ui.text.TextStyle(color = Kit.Text, fontSize = 15.sp),
+                cursorBrush = androidx.compose.ui.graphics.SolidColor(Kit.Accent), modifier = Modifier.fillMaxWidth().focusRequester(focus),
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Done),
+                keyboardActions = androidx.compose.foundation.text.KeyboardActions(onDone = { save() }),
+            )
+        }
+        Box(
+            Modifier.padding(top = 10.dp).fillMaxWidth().height(46.dp).raised(RoundedCornerShape(14.dp), on = true).clickable { save() },
+            contentAlignment = Alignment.Center,
+        ) { Text("Save", color = Kit.Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold) }
+    }
+}
 
 @Composable
 private fun RoundIcon(icon: ImageVector, label: String, enabled: Boolean = true, tint: Color = Ink, onClick: () -> Unit) {
     Box(
-        Modifier.size(LocalIconBox.current).clip(CircleShape).clickable(enabled = enabled, onClick = onClick),
+        Modifier.size(38.dp).clip(CircleShape).clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) { Icon(icon, label, tint = if (enabled) tint else tint.copy(alpha = 0.3f), modifier = Modifier.size(19.dp)) }
 }
@@ -283,8 +391,9 @@ fun ColorBody(vm: EditorViewModel, modifier: Modifier) {
         val density = androidx.compose.ui.platform.LocalDensity.current
         val view = LocalView.current
         val scope = rememberCoroutineScope()
-        val minControls = 200.dp
-        val maxControls = (total - 48.dp - 44.dp).coerceAtLeast(minControls)
+        // Low enough for a tall scope, high enough that the compact controls are whole: never a sliver of them.
+        val minControls = 224.dp
+        val maxControls = (total - 48.dp - pageDeckHeight(maxWidth)).coerceAtLeast(minControls)
         // The rests, as the share of the page the controls take.
         val lo = (minControls / total).coerceIn(0.2f, 0.6f)
         val hi = (maxControls / total).coerceIn(lo, 1f)
@@ -403,7 +512,7 @@ internal fun SplitPage(
         val view = LocalView.current
         val scope = rememberCoroutineScope()
         val minControls = 200.dp
-        val maxControls = (total - 48.dp - 44.dp).coerceAtLeast(minControls)
+        val maxControls = (total - 48.dp - pageDeckHeight(maxWidth)).coerceAtLeast(minControls)
         // The rests, as the share of the page the controls take.
         val lo = (minControls / total).coerceIn(0.2f, 0.6f)
         val hi = (maxControls / total).coerceIn(lo, 1f)
@@ -569,11 +678,21 @@ private fun ScopePanel(vm: EditorViewModel, height: androidx.compose.ui.unit.Dp,
                     Spacer(Modifier.width(2.dp))
                     Icon(Lucide.ChevronDown, "Choose scope", tint = if (!vm.colorShowTimeline) Palette.Accent else Ink, modifier = Modifier.size(15.dp).clickable { menu = true })
                 }
-                androidx.compose.material3.DropdownMenu(menu, onDismissRequest = { menu = false }, containerColor = Color(0xFF1B1C23)) {
-                    for (t in ScopeType.entries) androidx.compose.material3.DropdownMenuItem(
-                        text = { Text(t.label + if (t == ScopeType.HDR) "  ·  nits, MaxCLL" else "", color = if (t == s.type) Palette.Accent else Ink, fontSize = 14.sp) },
-                        onClick = { menu = false; vm.colorShowTimeline = false; vm.setScopes(s.copy(type = t)) },
-                    )
+                KPopover(menu, { menu = false }, width = 216.dp) {
+                    Column(Modifier.heightIn(max = 340.dp).verticalScroll(rememberScrollState()).padding(6.dp)) {
+                        for (t in ScopeType.entries) {
+                            val on = t == s.type && !vm.colorShowTimeline
+                            Row(
+                                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(if (on) Kit.AccentSoft else Color.Transparent)
+                                    .clickable { menu = false; vm.colorShowTimeline = false; vm.setScopes(s.copy(type = t)) }.padding(horizontal = 12.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(t.label + if (t == ScopeType.HDR) "  ·  nits, MaxCLL" else "", color = if (on) Palette.Accent else Ink, fontSize = 14.sp,
+                                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, modifier = Modifier.weight(1f))
+                                if (on) Icon(Lucide.Check, null, tint = Palette.Accent, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
                 }
             }
             Spacer(Modifier.weight(1f))
@@ -1074,46 +1193,6 @@ private fun Timecode(vm: EditorViewModel, modifier: Modifier) {
 
 // ---- transport and timeline ------------------------------------------------------------------------
 
-@Composable
-internal fun ColorTransport(vm: EditorViewModel) {
-    // Everything here is sized from the width of the screen (one unit is 1/400 of it), as the editor's transport is,
-    // so the row keeps its proportions on any phone, at any display size or font size, and nothing wraps or crowds.
-    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val u = maxWidth.coerceAtMost(440.dp) / 400f
-        val density = LocalDensity.current
-        fun sp(v: Float) = with(density) { (u * v).toPx().toSp() / fontScale }
-        @Composable
-        fun Btn(icon: ImageVector, label: String, onClick: () -> Unit) {
-            Box(Modifier.size(u * 34f).clip(CircleShape).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
-                Icon(icon, label, tint = Ink, modifier = Modifier.size(u * 18f))
-            }
-        }
-        Row(Modifier.fillMaxWidth().height(u * 44f).padding(horizontal = u * 10f), verticalAlignment = Alignment.CenterVertically) {
-            // The timecode and the HDR switch get the room they need; the clip count is short.
-            Row(Modifier.weight(1.7f), verticalAlignment = Alignment.CenterVertically) {
-                Text(vm.tc(vm.playheadUs), color = Palette.Accent, fontSize = sp(12.5f), fontFamily = Mono, maxLines = 1, softWrap = false)
-                Spacer(Modifier.width(u * 6f))
-                HdrToggle(vm, sp(10f), u * 7f, u * 3f)
-            }
-            Btn(Lucide.SkipBack, "Previous clip") { vm.jumpClip(-1) }
-            Btn(Lucide.ChevronsLeft, "Back one frame") { vm.stepFrames(-1) }
-            Box(
-                Modifier.size(u * 38f).clip(CircleShape).background(Palette.Accent).clickable { vm.togglePlay() },
-                contentAlignment = Alignment.Center,
-            ) { Icon(if (vm.isPlaying) Lucide.Pause else Lucide.Play, "Play", tint = Color.Black, modifier = Modifier.size(u * 18f)) }
-            Btn(Lucide.ChevronsRight, "Forward one frame") { vm.stepFrames(1) }
-            Btn(Lucide.SkipForward, "Next clip") { vm.jumpClip(1) }
-            // Which clip of the project this is, counting the pictures on every layer in time order.
-            val all = vm.tracks.filter { it.pictures }.flatMap { it.clips }.sortedBy { it.startUs }
-            val i = vm.gradeTarget?.let { t -> all.indexOfFirst { it.id == t.clip.id } } ?: -1
-            Text(
-                if (i >= 0) "${i + 1}/${all.size}" else "–/${all.size}", color = Palette.TextDim, fontSize = sp(12f), fontFamily = Mono,
-                maxLines = 1, softWrap = false, modifier = Modifier.weight(0.8f), textAlign = androidx.compose.ui.text.style.TextAlign.End,
-            )
-        }
-    }
-}
-
 /** Geometry of the Color page's timeline, in pixels. */
 private class CtGeo(density: Float, slim: Boolean = false) {
     val ruler = 22 * density
@@ -1296,19 +1375,10 @@ internal fun ColorTimeline(vm: EditorViewModel, height: androidx.compose.ui.unit
                                 else if (a?.isImage == true) Color(0xFF4A3D70) else Color(0xFF22324F)
                             drawRoundRect(base, Offset(x0, top), Size(w, h), r)
                             // Sound: the clip's waveform as it will be heard (its level and mute), in the lane's colour.
-                            if (sound && audible && a != null) vm.waves.get(a)?.let { peaks ->
+                            if (sound && audible && a != null) vm.waves.wave(a)?.let { peaks ->
                                 val ink = if (c.id == targetId) Color(0xFF6EE7B7) else if (a.isAudio) Color(0xFF4FB38C) else Color(0xFF6F96D8)
-                                val mid = top + h / 2
-                                val sx = xOf(c.startUs)
-                                var x = max(x0, areaL) + 1f
-                                while (x < x1 - 1f) {
-                                    val us = c.inUs + ((x - sx) / px * 1e6f * c.speed).toLong()
-                                    val i = (us * com.graden.editor.WaveformCache.PEAKS_PER_SEC / 1_000_000L).toInt().coerceIn(0, peaks.size - 1)
-                                    val v = (peaks[i].toInt() and 0xFF) / 255f * (if (c.snd.muted) 0f else c.snd.volume.coerceAtMost(1.5f))
-                                    val half = max(0.5f * dp, min(1f, v) * (h / 2 - 3 * dp))
-                                    drawLine(ink, Offset(x, mid - half), Offset(x, mid + half), 1.4f * dp)
-                                    x += 2.5f * dp
-                                }
+                                val vol = if (c.snd.muted) 0f else c.snd.volume.coerceAtMost(1.5f)
+                                drawWaveGraph(peaks, c.inUs.toDouble(), xOf(c.startUs), max(x0, areaL), x1 - 1f, top + h - dp, h - 4 * dp, 1e6 / px * c.speed, ink, WaveLevel { _, v -> heardHeight(v * vol) })
                             }
                             // Filmstrip from the scrub proxy, in the file's own shape.
                             if (!sound && a != null && !a.isAudio && a.width > 0 && w > 12 * dp) {
@@ -1401,12 +1471,22 @@ private fun Controls(vm: EditorViewModel, modifier: Modifier, frozen: Boolean = 
     var tab by remember { mutableIntStateOf(0) }
     var wheels by remember { mutableIntStateOf(0) }
     var picking by remember { mutableStateOf(false) }
-    Column(modifier.fillMaxWidth().background(if (card) ControlsCard else Panel)) {
+    var oneWheel by remember { mutableIntStateOf(0) }
+    // Short: the layers and the tabs become one slim line each. Tiny: one wheel at a time, its controls beside it. Both
+    // with a margin, so a panel dragged near the line does not flip back and forth.
+    var short by remember { mutableStateOf(false) }
+    var tiny by remember { mutableStateOf(false) }
+    val sizes = androidx.compose.ui.platform.LocalDensity.current
+    Column(modifier.fillMaxWidth().background(if (card) ControlsCard else Panel).onSizeChanged { sz ->
+        val oh = with(sizes) { sz.height.toDp() }
+        if (!short && oh < 320.dp) short = true else if (short && oh > 338.dp) short = false
+        if (!tiny && oh < 262.dp) tiny = true else if (tiny && oh > 280.dp) tiny = false
+    }) {
         if (!card) Box(Modifier.fillMaxWidth().height(1.dp).background(Palette.Line))
         // MCRAW only for MotionCam RAW clips: another clip under the playhead goes back to the grade.
         val isRaw = vm.gradeTarget?.clip?.let { vm.assets[it.assetId] }?.isRaw == true
         if (layer == Layer.RAW && !isRaw) layer = Layer.CORRECTION
-        LayerStrip(vm, layer) { layer = it }
+        LayerStrip(vm, layer, slim = short) { layer = it }
         if (layer == Layer.CORRECTION) {
             val g = vm.gradeTarget?.clip?.grade ?: Grade()
             val cv = g.curves
@@ -1418,7 +1498,7 @@ private fun Controls(vm: EditorViewModel, modifier: Modifier, frozen: Boolean = 
                 cv.hueHue.isNotEmpty() || cv.hueSat.isNotEmpty() || cv.hueLum.isNotEmpty() || cv.lumSat.isNotEmpty() || cv.satSat.isNotEmpty(),
                 g.mixer.active, g.warper.active, g.slice.active, g.detail.active || g.midDetail != 0f,
             )
-            PaletteTabs(listOf("Wheels", "Primaries", "HDR zones", "Log", "Curves", "Hue curves", "Mixer", "Warper", "Slice", "Detail"), tab, marks) { tab = it }
+            PaletteTabs(listOf("Wheels", "Primaries", "HDR zones", "Log", "Curves", "Hue curves", "Mixer", "Warper", "Slice", "Detail"), tab, marks, slim = short) { tab = it }
         }
         // All four wheels when there is room, two otherwise; with a margin either side, so a panel being dragged near
         // the line does not flip between them, and only a crossing rebuilds anything.
@@ -1435,7 +1515,7 @@ private fun Controls(vm: EditorViewModel, modifier: Modifier, frozen: Boolean = 
             val wd = with(hyst) { sz.width.toDp() }
             if (!rowWheels && wd >= 540.dp) rowWheels = true else if (rowWheels && wd < 500.dp) rowWheels = false
         }) {
-        CompositionLocalProvider(LocalDense provides dense) {
+        CompositionLocalProvider(LocalDense provides dense, LocalTiny provides tiny) {
         Box(Modifier.fillMaxSize()) {
             if (vm.gradeTarget == null) {
                 Text("No clip under the playhead", color = Palette.TextDim, fontSize = 13.sp, modifier = Modifier.align(Alignment.Center))
@@ -1452,7 +1532,9 @@ private fun Controls(vm: EditorViewModel, modifier: Modifier, frozen: Boolean = 
             }
             else when (tab) {
                 // All four wheels when there is room for them, as on Resolve's palette; otherwise two at a time.
-                0 -> if (rowWheels) Column(Modifier.fillMaxSize().padding(top = 6.dp)) {
+                0 -> androidx.compose.animation.Crossfade(tiny, animationSpec = androidx.compose.animation.core.tween(150), label = "wheels") { one ->
+                if (one) CompactWheels(vm, oneWheel) { oneWheel = it }
+                else if (rowWheels) Column(Modifier.fillMaxSize().padding(top = 6.dp)) {
                     Wheels(vm, listOf(WheelKind.LIFT, WheelKind.GAMMA, WheelKind.GAIN, WheelKind.OFFSET), big = true)
                 } else if (fourWheels) Column(Modifier.fillMaxSize().padding(top = 4.dp)) {
                     Box(Modifier.weight(1f)) { Wheels(vm, listOf(WheelKind.LIFT, WheelKind.GAMMA)) }
@@ -1463,8 +1545,9 @@ private fun Controls(vm: EditorViewModel, modifier: Modifier, frozen: Boolean = 
                         Segmented(listOf("Lift · Gamma", "Gain · Offset"), wheels) { wheels = it }
                     }
                     Box(Modifier.weight(1f)) {
-                        Wheels(vm, if (wheels == 0) listOf(WheelKind.LIFT, WheelKind.GAMMA) else listOf(WheelKind.GAIN, WheelKind.OFFSET))
+                        Wheels(vm, if (wheels == 0) listOf(WheelKind.LIFT, WheelKind.GAMMA) else listOf(WheelKind.GAIN, WheelKind.OFFSET), tight = short)
                     }
+                }
                 }
                 1 -> Primaries(vm, 0.dp)
                 2 -> ZonesPanel(vm)
@@ -1501,9 +1584,9 @@ private fun Segmented(items: List<String>, selected: Int, onSelect: (Int) -> Uni
 
 /** Two wheels side by side, as big as the room allows. */
 @Composable
-private fun Wheels(vm: EditorViewModel, kinds: List<WheelKind>, big: Boolean = false) {
+private fun Wheels(vm: EditorViewModel, kinds: List<WheelKind>, big: Boolean = false, tight: Boolean = false) {
     Row(Modifier.fillMaxSize().padding(horizontal = 4.dp, vertical = 2.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-        for (k in kinds) key(k) { ColorWheel(vm, k, Modifier.weight(1f).fillMaxHeight(), if (big) 220.dp else 112.dp) }
+        for (k in kinds) key(k) { ColorWheel(vm, k, Modifier.weight(1f).fillMaxHeight(), if (big) 220.dp else if (tight) 90.dp else 112.dp) }
     }
 }
 
@@ -1522,12 +1605,8 @@ private val ringColors = List(37) { i -> hueAt(-2 * PI * i / 36) }
 
 @Composable
 private fun ColorWheel(vm: EditorViewModel, kind: WheelKind, modifier: Modifier, maxDisc: androidx.compose.ui.unit.Dp = 112.dp) {
-    val view = LocalView.current
     val grade = vm.gradeTarget?.clip?.grade ?: Grade()
     val w = kind.of(grade)
-    val vmNow by rememberUpdatedState(vm)
-    var active by remember { mutableStateOf(false) }
-    val glow by animateFloatAsState(if (active) 1f else 0f, spring(0.8f, 600f), label = "glow")
     Column(modifier.padding(horizontal = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
             // The name and its reset sit in the wheel's top corners, so the disc gets all the height.
@@ -1537,99 +1616,157 @@ private fun ColorWheel(vm: EditorViewModel, kind: WheelKind, modifier: Modifier,
                 contentAlignment = Alignment.Center,
             ) { Icon(Lucide.RotateCcw, "Reset ${kind.label}", tint = if (w.isZero) Ink.copy(alpha = 0.25f) else Ink, modifier = Modifier.size(15.dp)) }
             // A moderate disc: big enough for fine moves, small enough to leave room for the timeline and scopes.
-            // Sized as it is laid out (the smaller side, at most 112 dp), so the panel can resize live without the
-            // wheel being rebuilt.
-            Canvas(
-                Modifier.squareFit(maxDisc).pointerInput(kind) {
-                    // Drag anywhere on the wheel: the puck follows the finger's movement (not its position), at a
-                    // gentle rate, so it never jumps and fine moves are easy. A soft click holds it at the centre.
-                    // Double tap: back to neutral.
-                    var lastTapAt = 0L
-                    awaitEachGesture {
-                        val down = awaitFirstDown()
-                        val v = vmNow
-                        val center = Offset(size.width / 2f, size.height / 2f)
-                        val r = size.width / 2f * 0.84f
-                        val start = kind.of(v.gradeTarget?.clip?.grade ?: Grade())
-                        var fu = start.u
-                        var fv = start.v
-                        var snapped = start.u == 0f && start.v == 0f
-                        var travel = 0f
-                        // Only a touch that starts on the disc itself, and only once it has really moved, changes anything.
-                        val onDisc = (down.position - center).getDistance() <= size.width / 2f
-                        var engaged = false
-                        val ticks = Ticker(view, 0.05f, 0f)
-                        while (true) {
-                            val e = awaitPointerEvent()
-                            val c = e.changes.firstOrNull() ?: break
-                            if (!c.pressed) break
-                            if (e.changes.size > 1) break
-                            val dlt = c.positionChange()
-                            travel += abs(dlt.x) + abs(dlt.y)
-                            // A touch that starts on the disc is the wheel's from the first move, so the page around it
-                            // (a scroll, the panel's drag bar) can never take it over halfway and make the puck stutter.
-                            if (onDisc) c.consume()
-                            if (!engaged) {
-                                if (!onDisc || travel < SLOP_DP * density) continue
-                                engaged = true
-                                active = true
-                                v.gradeStart()
-                                ticks.start(hypot(fu, fv))
-                            }
-                            // Slower near the centre, where small amounts matter most.
-                            val k = 0.42f + 0.25f * min(1f, hypot(fu, fv))
-                            fu += dlt.x / r * k
-                            fv -= dlt.y / r * k
-                            val m = hypot(fu, fv)
-                            if (m > 1f) { fu /= m; fv /= m }
-                            val inDetent = hypot(fu, fv) < 0.035f
-                            if (inDetent && !snapped) view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            snapped = inDetent
-                            val (ou, ov) = if (inDetent) 0f to 0f else fu to fv
-                            if (!inDetent) ticks.at(hypot(ou, ov))
-                            v.setGrade { g -> kind.set(g, kind.of(g).copy(u = ou, v = ov)) }
-                            c.consume()
-                        }
-                        active = false
-                        val now = System.currentTimeMillis()
-                        if (!engaged && onDisc && travel < SLOP_DP * density) {
-                            // A double tap on the disc puts the colour back to neutral.
-                            if (now - lastTapAt < 320) {
-                                v.gradeOnce { g -> kind.set(g, kind.of(g).copy(u = 0f, v = 0f)) }
-                                view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
-                                lastTapAt = 0L
-                            } else lastTapAt = now
-                        }
-                        if (engaged) v.gradeEnd()
-                    }
-                },
-            ) {
-                val c = center
-                val rOut = size.width / 2f
-                val ring = 6.dp.toPx()
-                val rIn = rOut * 0.84f
-                // Hue ring, then a dark field with the faintest hue in it, so the direction reads without glare.
-                drawCircle(Brush.sweepGradient(ringColors, c), rOut - ring / 2, c, style = Stroke(ring))
-                drawCircle(Color(0xFF0D0E12), rOut - ring, c)
-                drawCircle(Brush.sweepGradient(ringColors.map { it.copy(alpha = 0.16f) }, c), rOut - ring, c)
-                drawCircle(Brush.radialGradient(listOf(Color(0xFF0D0E12), Color(0xFF0D0E12).copy(alpha = 0f)), c, rIn * 0.9f), rIn, c)
-                val gl = Color.White.copy(alpha = 0.10f)
-                drawLine(gl, Offset(c.x - rIn, c.y), Offset(c.x + rIn, c.y), 1.dp.toPx())
-                drawLine(gl, Offset(c.x, c.y - rIn), Offset(c.x, c.y + rIn), 1.dp.toPx())
-                drawCircle(gl, rIn * 0.5f, c, style = Stroke(1.dp.toPx()))
-                if (glow > 0f) drawCircle(Palette.Accent.copy(alpha = 0.35f * glow), rOut - ring / 2, c, style = Stroke(ring + 2.dp.toPx()))
-                val p = Offset(c.x + w.u * rIn, c.y - w.v * rIn)
-                if (!w.isZero || w.reach > 0f) drawLine(Color.White.copy(alpha = 0.45f), c, p, 1.5.dp.toPx(), StrokeCap.Round)
-                drawCircle(Color.White.copy(alpha = 0.5f), 2.dp.toPx(), c)
-                val pr = (if (active) 11f else 9f).dp.toPx()
-                drawCircle(Color.Black.copy(alpha = 0.5f), pr + 2.dp.toPx(), p)
-                drawCircle(hueAt(kotlin.math.atan2(w.v, w.u).toDouble(), 0.42f * min(1f, w.reach * 3f)), pr, p)
-                drawCircle(Color.White, pr, p, style = Stroke(2.dp.toPx()))
-            }
+            WheelDisc(vm, kind, w, Modifier.squareFit(maxDisc))
         }
         MasterJog(vm, kind, w)
         ChannelStrip(vm, kind, w)
         Spacer(Modifier.height(4.dp))
+    }
+}
+
+/**
+ * The disc itself. Sized as it is laid out, so the panel can resize live without the wheel being rebuilt.
+ */
+@Composable
+private fun WheelDisc(vm: EditorViewModel, kind: WheelKind, w: Wheel, modifier: Modifier) {
+    val view = LocalView.current
+    val vmNow by rememberUpdatedState(vm)
+    var active by remember { mutableStateOf(false) }
+    val glow by animateFloatAsState(if (active) 1f else 0f, spring(0.8f, 600f), label = "glow")
+    Canvas(
+        modifier.pointerInput(kind) {
+            // Drag anywhere on the wheel: the puck follows the finger's movement (not its position), at a
+            // gentle rate, so it never jumps and fine moves are easy. A soft click holds it at the centre.
+            // Double tap: back to neutral.
+            var lastTapAt = 0L
+            awaitEachGesture {
+                val down = awaitFirstDown()
+                val v = vmNow
+                val center = Offset(size.width / 2f, size.height / 2f)
+                val r = size.width / 2f * 0.84f
+                val start = kind.of(v.gradeTarget?.clip?.grade ?: Grade())
+                var fu = start.u
+                var fv = start.v
+                var snapped = start.u == 0f && start.v == 0f
+                var travel = 0f
+                // Only a touch that starts on the disc itself, and only once it has really moved, changes anything.
+                val onDisc = (down.position - center).getDistance() <= size.width / 2f
+                var engaged = false
+                val ticks = Ticker(view, 0.05f, 0f)
+                while (true) {
+                    val e = awaitPointerEvent()
+                    val c = e.changes.firstOrNull() ?: break
+                    if (!c.pressed) break
+                    if (e.changes.size > 1) break
+                    val dlt = c.positionChange()
+                    travel += abs(dlt.x) + abs(dlt.y)
+                    // A touch that starts on the disc is the wheel's from the first move, so the page around it
+                    // (a scroll, the panel's drag bar) can never take it over halfway and make the puck stutter.
+                    if (onDisc) c.consume()
+                    if (!engaged) {
+                        if (!onDisc || travel < SLOP_DP * density) continue
+                        engaged = true
+                        active = true
+                        v.gradeStart()
+                        ticks.start(hypot(fu, fv))
+                    }
+                    // Slower near the centre, where small amounts matter most.
+                    val k = 0.42f + 0.25f * min(1f, hypot(fu, fv))
+                    fu += dlt.x / r * k
+                    fv -= dlt.y / r * k
+                    val m = hypot(fu, fv)
+                    if (m > 1f) { fu /= m; fv /= m }
+                    val inDetent = hypot(fu, fv) < 0.035f
+                    if (inDetent && !snapped) view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    snapped = inDetent
+                    val (ou, ov) = if (inDetent) 0f to 0f else fu to fv
+                    if (!inDetent) ticks.at(hypot(ou, ov))
+                    v.setGrade { g -> kind.set(g, kind.of(g).copy(u = ou, v = ov)) }
+                    c.consume()
+                }
+                active = false
+                val now = System.currentTimeMillis()
+                if (!engaged && onDisc && travel < SLOP_DP * density) {
+                    // A double tap on the disc puts the colour back to neutral.
+                    if (now - lastTapAt < 320) {
+                        v.gradeOnce { g -> kind.set(g, kind.of(g).copy(u = 0f, v = 0f)) }
+                        view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+                        lastTapAt = 0L
+                    } else lastTapAt = now
+                }
+                if (engaged) v.gradeEnd()
+            }
+        },
+    ) {
+        val c = center
+        val rOut = size.width / 2f
+        val ring = 6.dp.toPx()
+        val rIn = rOut * 0.84f
+        // Hue ring, then a dark field with the faintest hue in it, so the direction reads without glare.
+        drawCircle(Brush.sweepGradient(ringColors, c), rOut - ring / 2, c, style = Stroke(ring))
+        drawCircle(Color(0xFF0D0E12), rOut - ring, c)
+        drawCircle(Brush.sweepGradient(ringColors.map { it.copy(alpha = 0.16f) }, c), rOut - ring, c)
+        drawCircle(Brush.radialGradient(listOf(Color(0xFF0D0E12), Color(0xFF0D0E12).copy(alpha = 0f)), c, rIn * 0.9f), rIn, c)
+        val gl = Color.White.copy(alpha = 0.10f)
+        drawLine(gl, Offset(c.x - rIn, c.y), Offset(c.x + rIn, c.y), 1.dp.toPx())
+        drawLine(gl, Offset(c.x, c.y - rIn), Offset(c.x, c.y + rIn), 1.dp.toPx())
+        drawCircle(gl, rIn * 0.5f, c, style = Stroke(1.dp.toPx()))
+        if (glow > 0f) drawCircle(Palette.Accent.copy(alpha = 0.35f * glow), rOut - ring / 2, c, style = Stroke(ring + 2.dp.toPx()))
+        val p = Offset(c.x + w.u * rIn, c.y - w.v * rIn)
+        if (!w.isZero || w.reach > 0f) drawLine(Color.White.copy(alpha = 0.45f), c, p, 1.5.dp.toPx(), StrokeCap.Round)
+        drawCircle(Color.White.copy(alpha = 0.5f), 2.dp.toPx(), c)
+        val pr = (if (active) 11f else 9f).dp.toPx()
+        drawCircle(Color.Black.copy(alpha = 0.5f), pr + 2.dp.toPx(), p)
+        drawCircle(hueAt(kotlin.math.atan2(w.v, w.u).toDouble(), 0.42f * min(1f, w.reach * 3f)), pr, p)
+        drawCircle(Color.White, pr, p, style = Stroke(2.dp.toPx()))
+    }
+}
+
+/**
+ * The wheels when the panel is at its lowest: one at a time, as tall as there is room for, with which wheel it is, its
+ * master strip and its channels beside it. Everything the full layout has, nothing cut off.
+ */
+@Composable
+private fun CompactWheels(vm: EditorViewModel, at: Int, onAt: (Int) -> Unit) {
+    val kinds = listOf(WheelKind.LIFT, WheelKind.GAMMA, WheelKind.GAIN, WheelKind.OFFSET)
+    val kind = kinds[at.coerceIn(0, 3)]
+    val grade = vm.gradeTarget?.clip?.grade ?: Grade()
+    val w = kind.of(grade)
+    Row(Modifier.fillMaxSize().padding(start = 12.dp, end = 10.dp, top = 4.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        // The wheel slides through as another is picked.
+        androidx.compose.animation.AnimatedContent(
+            kind, Modifier.fillMaxHeight(),
+            transitionSpec = {
+                val d = if (targetState.ordinal > initialState.ordinal) 1 else -1
+                (androidx.compose.animation.slideInHorizontally(spring(0.9f, 600f)) { it / 4 * d } + androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(140)))
+                    .togetherWith(androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(90)))
+            },
+            contentAlignment = Alignment.Center, label = "wheel",
+        ) { k -> WheelDisc(vm, k, k.of(grade), Modifier.squareFit(168.dp)) }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.SpaceEvenly) {
+            Row(Modifier.fillMaxWidth().height(32.dp).clip(RoundedCornerShape(50)).background(Color(0xFF101116)).padding(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                for ((i, k) in kinds.withIndex()) {
+                    val on = i == at
+                    val used = !k.of(grade).isZero
+                    Box(
+                        Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(50)).background(if (on) Color(0xFF3A2817) else Color.Transparent).clickable { onAt(i) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(k.label, color = if (on) Palette.Accent else Ink, fontSize = 11.5.sp, lineHeight = 14.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium, maxLines = 1, softWrap = false)
+                        if (used) Box(Modifier.align(Alignment.TopEnd).padding(top = 3.dp, end = 5.dp).size(4.dp).clip(CircleShape).background(Palette.Accent))
+                    }
+                }
+                Box(
+                    Modifier.width(30.dp).fillMaxHeight().clip(CircleShape).clickable(enabled = !w.isZero) { vm.gradeOnce { kind.set(it, Wheel()) } },
+                    contentAlignment = Alignment.Center,
+                ) { Icon(Lucide.RotateCcw, "Reset ${kind.label}", tint = if (w.isZero) Ink.copy(alpha = 0.25f) else Ink, modifier = Modifier.size(14.dp)) }
+            }
+            key(kind) {
+                MasterJog(vm, kind, w)
+                ChannelStrip(vm, kind, w)
+            }
+        }
     }
 }
 
@@ -1704,10 +1841,10 @@ private fun ChannelPill(vm: EditorViewModel, kind: WheelKind, ch: Int, value: Fl
         contentAlignment = Alignment.Center,
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(listOf("Y", "R", "G", "B")[ch], color = col.copy(alpha = 0.75f), fontSize = 8.sp, fontWeight = FontWeight.SemiBold)
+            Text(listOf("Y", "R", "G", "B")[ch], color = col.copy(alpha = 0.75f), fontSize = 8.sp, lineHeight = 9.sp, fontWeight = FontWeight.SemiBold)
             Text(
                 if (kind == WheelKind.OFFSET) "%.1f".format(value) else "%.2f".format(value),
-                color = if (changed || active) col else col.copy(alpha = 0.7f), fontSize = 10.sp, fontFamily = Mono,
+                color = if (changed || active) col else col.copy(alpha = 0.7f), fontSize = 10.sp, lineHeight = 12.sp, fontFamily = Mono, maxLines = 1, softWrap = false,
             )
         }
     }

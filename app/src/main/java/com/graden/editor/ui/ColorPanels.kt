@@ -95,9 +95,9 @@ private val BlueC = Color(0xFF5C8DFF)
 
 /** The palettes under the scopes, as a row of tabs with a line under the chosen one. */
 @Composable
-internal fun PaletteTabs(items: List<String>, selected: Int, marks: List<Boolean> = emptyList(), onSelect: (Int) -> Unit) {
+internal fun PaletteTabs(items: List<String>, selected: Int, marks: List<Boolean> = emptyList(), slim: Boolean = false, onSelect: (Int) -> Unit) {
     Row(
-        Modifier.fillMaxWidth().height(40.dp).horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp),
+        Modifier.fillMaxWidth().height(if (slim) 32.dp else 40.dp).horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         for ((i, t) in items.withIndex()) {
@@ -111,7 +111,7 @@ internal fun PaletteTabs(items: List<String>, selected: Int, marks: List<Boolean
                     // A dot on palettes that are changing the picture.
                     if (marks.getOrNull(i) == true) { Spacer(Modifier.width(4.dp)); Box(Modifier.size(5.dp).clip(CircleShape).background(Palette.Accent.copy(alpha = if (on) 1f else 0.7f))) }
                 }
-                Spacer(Modifier.height(5.dp))
+                Spacer(Modifier.height(if (slim) 2.dp else 5.dp))
                 Box(Modifier.width(18.dp).height(2.dp).clip(RoundedCornerShape(1.dp)).background(if (on) Palette.Accent else Color.Transparent))
             }
         }
@@ -146,7 +146,7 @@ private fun SmallAction(label: String, enabled: Boolean = true, onClick: () -> U
 
 /**
  * One curve, shaped with a finger. Touch the line to add a point there and drag it; drag a point to move it; tap a
- * point to select it, double tap to remove it. The custom curves keep their two end points (they can move up and down);
+ * point to select it, double tap to remove it. The custom curves keep their two end points (they move in any direction but cannot be removed);
  * hue curves wrap round. Every touch is one undo step.
  */
 @Composable
@@ -215,10 +215,10 @@ private fun CurveEditor(
                         travel += abs(d.x) + abs(d.y)
                         acc += d
                         if (existing && travel < 6.dp.toPx()) continue
-                        val endPoint = custom && (idx == 0 || idx == pts.size - 1)
+                        // End points move both ways too, as in Resolve: in from the side clips the blacks or whites.
                         val lo = if (idx > 0) pts[idx - 1].x + 0.01f else 0f
                         val hi = if (idx < pts.size - 1) pts[idx + 1].x - 0.01f else 1f
-                        val nx = if (endPoint) start.x else (start.x + acc.x / w).coerceIn(lo, hi)
+                        val nx = (start.x + acc.x / w).coerceIn(lo, hi)
                         val ny = (start.y - acc.y / h).coerceIn(0f, 1f)
                         pts[idx] = CurvePt(nx, ny)
                         v.setGrade { setNow(it, pts.toList()) }
@@ -504,7 +504,7 @@ private fun LutLibraryDialog(vm: EditorViewModel, onImport: () -> Unit, onDismis
             Row(Modifier.fillMaxWidth().padding(start = 18.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("Add a LUT", color = Txt, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                 Row(
-                    Modifier.clip(RoundedCornerShape(10.dp)).background(Palette.Accent).clickable(onClick = onImport).padding(horizontal = 12.dp, vertical = 7.dp),
+                    Modifier.raised(RoundedCornerShape(12.dp), on = true).clickable(onClick = onImport).padding(horizontal = 12.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(Lucide.Plus, null, tint = Color.Black, modifier = Modifier.size(14.dp))
@@ -742,7 +742,7 @@ internal enum class Layer(val title: String, val icon: androidx.compose.ui.graph
  * it changes the picture; tap to work on it, hold to switch it on or off.
  */
 @Composable
-internal fun LayerStrip(vm: EditorViewModel, selected: Layer, onSelect: (Layer) -> Unit) {
+internal fun LayerStrip(vm: EditorViewModel, selected: Layer, slim: Boolean = false, onSelect: (Layer) -> Unit) {
     val clip = vm.gradeTarget?.clip
     val asset = clip?.let { vm.assets[it.assetId] }
     vm.colourProbes
@@ -780,14 +780,14 @@ internal fun LayerStrip(vm: EditorViewModel, selected: Layer, onSelect: (Layer) 
     val scroll = rememberScrollState()
     // The chosen layer is brought into view (it may be off to the side when the page opens).
     val density = androidx.compose.ui.platform.LocalDensity.current
-    androidx.compose.runtime.LaunchedEffect(selected) {
-        val step = with(density) { (128.dp + 8.dp).toPx() }
+    androidx.compose.runtime.LaunchedEffect(selected, slim) {
+        val step = with(density) { ((if (slim) 116.dp else 128.dp) + 8.dp).toPx() }
         val at = selected.ordinal - (if (asset?.isRaw == true) 0 else 1)
         scroll.animateScrollTo((at * step - step).toInt().coerceAtLeast(0))
     }
     // The layers in the order they act, joined by a line: the picture flows left to right through them.
     Row(
-        Modifier.fillMaxWidth().horizontalScroll(scroll).padding(horizontal = 8.dp, vertical = 6.dp)
+        Modifier.fillMaxWidth().horizontalScroll(scroll).padding(horizontal = 8.dp, vertical = if (slim) 5.dp else 6.dp)
             .drawBehind { drawLine(Color(0xFF2A2C35), Offset(0f, size.height / 2), Offset(size.width, size.height / 2), 1.5.dp.toPx()) },
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -798,8 +798,8 @@ internal fun LayerStrip(vm: EditorViewModel, selected: Layer, onSelect: (Layer) 
             // Camera RAW only means something for RAW recordings; for other clips it is there, greyed.
             val usable = l != Layer.RAW || asset?.isRaw == true
             Row(
-                Modifier.graphicsLayer { alpha = if (usable) 1f else 0.4f }.width(128.dp).height(48.dp).clip(RoundedCornerShape(12.dp)).background(if (on) Color(0xFF2C2116) else Color(0xFF17181E))
-                    .border(1.dp, if (on) Palette.Accent.copy(alpha = 0.75f) else Color(0xFF24262E), RoundedCornerShape(12.dp))
+                Modifier.graphicsLayer { alpha = if (usable) 1f else 0.4f }.width(if (slim) 116.dp else 128.dp).height(if (slim) 32.dp else 48.dp).clip(RoundedCornerShape(if (slim) 10.dp else 12.dp)).background(if (on) Color(0xFF2C2116) else Color(0xFF17181E))
+                    .border(1.dp, if (on) Palette.Accent.copy(alpha = 0.75f) else Color(0xFF24262E), RoundedCornerShape(if (slim) 10.dp else 12.dp))
                     .pointerInput(l) {
                         detectTapGestures(
                             onTap = { onSelect(l) },
@@ -813,6 +813,14 @@ internal fun LayerStrip(vm: EditorViewModel, selected: Layer, onSelect: (Layer) 
                     }.padding(horizontal = 9.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                // Slim: one line, the icon lit when the layer does something.
+                if (slim) {
+                    Icon(l.icon, null, tint = if (active) Palette.Accent else Dim, modifier = Modifier.size(14.dp))
+                    Text(l.title, color = if (on) Palette.Accent else Txt, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(start = 6.dp).weight(1f))
+                    if (active) Box(Modifier.size(5.dp).clip(CircleShape).background(Palette.Accent))
+                    return@Row
+                }
                 Box(
                     Modifier.size(26.dp).clip(RoundedCornerShape(8.dp)).background(if (active) Palette.Accent.copy(alpha = 0.18f) else Color(0xFF22232A)),
                     contentAlignment = Alignment.Center,

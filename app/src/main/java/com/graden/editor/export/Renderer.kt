@@ -30,6 +30,8 @@ import com.graden.editor.MediaAsset
 import com.graden.editor.ProjectMeta
 import com.graden.editor.Track
 import com.graden.editor.Transitions
+import com.graden.editor.opacityAt
+import com.graden.editor.tfAt
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -668,7 +670,7 @@ class Compositor(private val context: Context, private val project: ExportProjec
         lastStabilised = pics.any { (_, list) -> list.any { project.stabs.containsKey(it.clip.id) } }
         // Edges only need the 4× buffer (and its copy, about 11 ms a 4K frame on Adreno and Mali) when a picture is turned
         // by other than a quarter turn; upright pictures have straight pixel-aligned edges.
-        val smooth = pics.any { (_, list) -> list.any { p -> ((p.clip.tf.rot + (p.look?.rot ?: 0f)) % 90f).let { abs(it) > 0.01f && abs(it) < 89.99f } } }
+        val smooth = pics.any { (_, list) -> list.any { p -> ((p.clip.tfAt(us - p.clip.startUs).rot + (p.look?.rot ?: 0f)) % 90f).let { abs(it) > 0.01f && abs(it) < 89.99f } } }
         drawFbo = if (smooth) msaaFbo else resolveFbo
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, drawFbo)
         GLES20.glViewport(0, 0, outW, outH)
@@ -682,7 +684,7 @@ class Compositor(private val context: Context, private val project: ExportProjec
         for ((t, lp) in stack) {
             if (lp == null) { drawTexts(t, us); continue }
             lp.first?.let { fill(it) }
-            for (p in lp.second) drawPicture(p, us)
+            for (p in lp.second) if (p.clip.blend == com.graden.editor.Blend.NORMAL) drawPicture(p, us) else drawBlended(p, us, smooth)
         }
         GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
         GLES20.glDisable(GLES20.GL_BLEND)
@@ -874,6 +876,94 @@ class Compositor(private val context: Context, private val project: ExportProjec
     private val stabTmp = FloatArray(9)
     private val stabGl = com.graden.editor.StabGl()
 
+    // Blend modes other than Normal: the layer is drawn on its own, then laid over a copy of what is under it by a shader
+    // with the same formulas as Android's blend modes (which the preview uses).
+    // ---- blend modes ----------------------------------------------------------------------------------------------
+    // A blended picture is drawn alone into a buffer of its own (transparent around it, multisampled when it is turned),
+    // what is under it is copied, and the two are mixed by the mode's formula ([com.graden.editor.Blend.GLSL]) back into
+    // the picture buffer. Made the first time a blended picture is met; most exports never need them.
+    private var layerTex = 0
+    private var layerFbo = 0
+    private var layerMsaaRb = 0
+    private var layerMsaaFbo = 0
+    private var backTex = 0
+    private var backFbo = 0
+    private var blendProg = 0
+
+    private fun blendBuffers() {
+        if (layerFbo != 0) return
+        val colour = if (tenBit) GLES30.GL_RGBA16F else GLES30.GL_RGBA8
+        val ids = IntArray(1)
+        fun tex(): Int {
+            GLES20.glGenTextures(1, ids, 0)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ids[0])
+            GLES30.glTexStorage2D(GLES20.GL_TEXTURE_2D, 1, colour, outW, outH)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            return ids[0]
+        }
+        fun fbo(t: Int): Int {
+            GLES30.glGenFramebuffers(1, ids, 0)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, ids[0])
+            GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, t, 0)
+            return ids[0]
+        }
+        layerTex = tex(); layerFbo = fbo(layerTex)
+        backTex = tex(); backFbo = fbo(backTex)
+        val max = IntArray(1)
+        GLES30.glGetIntegerv(GLES30.GL_MAX_SAMPLES, max, 0)
+        GLES30.glGenRenderbuffers(1, ids, 0); layerMsaaRb = ids[0]
+        GLES30.glBindRenderbuffer(GLES30.GL_RENDERBUFFER, layerMsaaRb)
+        GLES30.glRenderbufferStorageMultisample(GLES30.GL_RENDERBUFFER, min(4, max[0]).coerceAtLeast(1), colour, outW, outH)
+        GLES30.glGenFramebuffers(1, ids, 0); layerMsaaFbo = ids[0]
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, layerMsaaFbo)
+        GLES30.glFramebufferRenderbuffer(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_RENDERBUFFER, layerMsaaRb)
+        blendProg = link(COPY_VERTEX, com.graden.editor.Blend.GLSL)
+    }
+
+    private fun blit(from: Int, to: Int) {
+        GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, from)
+        GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, to)
+        GLES30.glBlitFramebuffer(0, 0, outW, outH, 0, 0, outW, outH, GLES20.GL_COLOR_BUFFER_BIT, GLES20.GL_NEAREST)
+    }
+
+    private fun drawBlended(p: Pic, us: Long, smooth: Boolean) {
+        blendBuffers()
+        val main = drawFbo
+        // The picture alone, premultiplied, on transparent: drawn exactly as a normal picture is.
+        val alone = if (smooth) layerMsaaFbo else layerFbo
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, alone)
+        GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
+        GLES20.glClearColor(0f, 0f, 0f, 0f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        GLES20.glEnable(GLES20.GL_SCISSOR_TEST)
+        drawFbo = alone
+        try { drawPicture(p, us) } finally { drawFbo = main }
+        // Blits are cut by the scissor: off while copying whole buffers.
+        GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
+        if (smooth) blit(layerMsaaFbo, layerFbo)
+        blit(main, backFbo)
+        GLES20.glEnable(GLES20.GL_SCISSOR_TEST)
+        // Mixed back over what was there, inside the canvas.
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, main)
+        GLES20.glViewport(0, 0, outW, outH)
+        val wasBlend = GLES20.glIsEnabled(GLES20.GL_BLEND)
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glUseProgram(blendProg)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, backTex)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(blendProg, "uBack"), 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, layerTex)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(blendProg, "uLayer"), 1)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(blendProg, "uMode"), p.clip.blend)
+        drawQuad(blendProg)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        if (wasBlend) GLES20.glEnable(GLES20.GL_BLEND)
+    }
+
     private fun drawPicture(p: Pic, us: Long) {
         val a = p.asset
         val cw = canvas[2].toFloat()
@@ -883,7 +973,8 @@ class Compositor(private val context: Context, private val project: ExportProjec
         val (bw, bh) = CanvasGeoMath.base(cw, ch, aspect, fillMode)
         val bx = (cw - bw) / 2f
         val by = (ch - bh) / 2f
-        val tf = p.clip.tf
+        val local = us - p.clip.startUs
+        val tf = p.clip.tfAt(local)
         val look = p.look
         val s = project.centreScale(p.clip) * tf.scale
         val sx = s * (look?.sx ?: 1f) * (if (tf.flipH) -1f else 1f)
@@ -891,7 +982,7 @@ class Compositor(private val context: Context, private val project: ExportProjec
         val rot = Math.toRadians((tf.rot + (look?.rot ?: 0f)).toDouble())
         val tx = (tf.x + (look?.tx ?: 0f)) * cw
         val ty = (tf.y + (look?.ty ?: 0f)) * ch
-        val alpha = (look?.alpha ?: 1f).coerceIn(0f, 1f)
+        val alpha = ((look?.alpha ?: 1f) * p.clip.opacityAt(local)).coerceIn(0f, 1f)
         if (alpha <= 0.001f || abs(sx) < 1e-4f || abs(sy) < 1e-4f) return
         // Where the picture lands, in output pixels, for choosing how much of the source to keep.
         val shownW = abs(bw * sx)
@@ -1143,12 +1234,12 @@ void main() {
         fun gradeFragment(): String {
             val g = GradeShader.FRAGMENT
             var body = g.substring(g.indexOf("// GRADE-BODY"))
-            body = body.replace("vec3 raw(vec2 p) { vec2 s = stabUv(p); return texture2D(uSrc, (uTex * vec4(s, 0.0, 1.0)).xy).rgb; }", "vec3 raw(vec2 p) { return texture2D(uSrc, stabUv(p)).rgb; }")
+            body = body.replace("vec3 tap(vec2 s) { return texture2D(uSrc, (uTex * vec4(s, 0.0, 1.0)).xy).rgb; }", "vec3 tap(vec2 s) { return texture2D(uSrc, s).rgb; }")
             body = body.replace("void main()", "vec4 gradeMain()")
             body = body.replace("gl_FragColor = ", "return ")
             // An early "gl_FragColor = …; return;" becomes "return …; return;": the second return goes.
             body = body.replace(Regex("""(return [^;]+;)\s*return;"""), "$1")
-            check(body.contains("vec4 gradeMain()") && body.contains("texture2D(uSrc, stabUv(p))") && body.contains("vec3 o = fin(c);")) { "Grade shader changed; export needs updating" }
+            check(body.contains("vec4 gradeMain()") && body.contains("texture2D(uSrc, s).rgb") && body.contains("vec3 o = fin(c);")) { "Grade shader changed; export needs updating" }
             return """
 #extension GL_OES_standard_derivatives : enable
 precision highp float;
@@ -1176,11 +1267,12 @@ void main() {
     if (cover <= 0.0) discard;
     vUv = (p - uBase.xy) / (uBase.zw - uBase.xy);
     vec4 c = gradeMain();
-    float a = uAlpha * cover;
-    gl_FragColor = vec4(c.rgb * a, a);
+    // The grade gives premultiplied colour (a chroma key makes it see-through).
+    gl_FragColor = c * (uAlpha * cover);
 }
 """
         }
+
 
         const val COPY_VERTEX = """
 attribute vec2 aPos;

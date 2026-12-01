@@ -713,9 +713,25 @@ internal fun SlicePanel(vm: EditorViewModel) {
 internal fun LogPanel(vm: EditorViewModel) {
     val l = gr(vm).logWheels
     Scroll {
-        PaletteHeader("Log Wheels", "Colour and level for shadows, midtones and highlights", l.on, l != LogLayer(),
-            { vm.gradeOnce { it.copy(logWheels = it.logWheels.copy(on = !it.logWheels.on)) } }, { vm.gradeOnce { it.copy(logWheels = LogLayer()) } })
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        val header = @Composable { PaletteHeader("Log Wheels", "Colour and level for shadows, midtones and highlights", l.on, l != LogLayer(),
+            { vm.gradeOnce { it.copy(logWheels = it.logWheels.copy(on = !it.logWheels.on)) } }, { vm.gradeOnce { it.copy(logWheels = LogLayer()) } }) }
+        val tiny = LocalTiny.current
+        if (!tiny) header()
+        if (tiny) {
+            var at by remember { mutableIntStateOf(0) }
+            val names = listOf("Shadow", "Midtone", "Highlight")
+            val w = when (at) { 0 -> l.shadow; 1 -> l.midtone; else -> l.highlight }
+            fun with(g: Grade, nw: Wheel) = g.copy(logWheels = when (at) { 0 -> g.logWheels.copy(shadow = nw); 1 -> g.logWheels.copy(midtone = nw); else -> g.logWheels.copy(highlight = nw) })
+            fun of(g: Grade) = when (at) { 0 -> g.logWheels.shadow; 1 -> g.logWheels.midtone; else -> g.logWheels.highlight }
+            Row(Modifier.fillMaxWidth().height(104.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                key(at) { DiscPad(vm, w.u, w.v, Modifier.size(104.dp)) { u, v -> { g: Grade -> with(g, of(g).copy(u = u, v = v)) } } }
+                Column(Modifier.weight(1f)) {
+                    KSegmented(names, at) { at = it }
+                    Spacer(Modifier.height(6.dp))
+                    key(at) { ProSlider(vm, P("Level", -1f, 1f, 0f, "%+.2f", { of(it).y }) { g, v -> with(g, of(g).copy(y = v)) }) }
+                }
+            }
+        } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             for ((k, name) in listOf("Shadow", "Midtone", "Highlight").withIndex()) {
                 val w = when (k) { 0 -> l.shadow; 1 -> l.midtone; else -> l.highlight }
                 fun with(g: Grade, nw: Wheel) = g.copy(logWheels = when (k) { 0 -> g.logWheels.copy(shadow = nw); 1 -> g.logWheels.copy(midtone = nw); else -> g.logWheels.copy(highlight = nw) })
@@ -729,6 +745,7 @@ internal fun LogPanel(vm: EditorViewModel) {
             }
         }
         Spacer(Modifier.height(10.dp))
+        if (tiny) header()
         SectionCard("Ranges", "Where shadows end and highlights start", l.low != 0.333f || l.high != 0.55f || l.mix != 1f,
             onReset = { vm.gradeOnce { it.copy(logWheels = it.logWheels.copy(low = 0.333f, high = 0.55f, mix = 1f)) } }) {
             RangeSlider("Low – High", l.low, l.high, 0.08f, Brush.horizontalGradient(listOf(Color.Black, Color.White)),

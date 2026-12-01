@@ -88,11 +88,11 @@ private val Hair = Color(0xFF24252C)
 
 @Composable
 fun CinemaTopBar(vm: EditorViewModel) {
-    BackHandler { vm.closeCinema() }
+    BackHandler(vm.cinemaOpen) { vm.closeCinema() }
     val l = vm.cinemaTarget
     val npu = vm.cinemaEngine == "NPU"
-    Row(Modifier.fillMaxWidth().height(52.dp).padding(start = 4.dp, end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon2(Lucide.X, "Close") { vm.closeCinema() }
+    Row(Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        BarKey(Lucide.X, "Close") { vm.closeCinema() }
         Column(Modifier.weight(1f).padding(start = 2.dp)) {
             Text("Cinema DOF", color = Pro.Text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -102,19 +102,7 @@ fun CinemaTopBar(vm: EditorViewModel) {
                 Text("   " + (l?.let { vm.assets[it.clip.assetId]?.name } ?: ""), color = Pro.Dim, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
-        Icon2(Lucide.Undo, "Undo", enabled = vm.canUndo) { vm.undo() }
-        Icon2(Lucide.Redo, "Redo", enabled = vm.canRedo) { vm.redo() }
-        Spacer(Modifier.width(6.dp))
-        Box(Modifier.clip(RoundedCornerShape(50)).background(Palette.Accent).clickable { vm.closeCinema() }.padding(horizontal = 16.dp, vertical = 8.dp)) {
-            Text("Done", color = Color.Black, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-        }
-    }
-}
-
-@Composable
-private fun Icon2(icon: ImageVector, label: String, enabled: Boolean = true, onClick: () -> Unit) {
-    Box(Modifier.size(36.dp).clip(CircleShape).clickable(enabled = enabled, onClick = onClick), contentAlignment = Alignment.Center) {
-        Icon(icon, label, tint = if (enabled) Pro.Text else Pro.Faint, modifier = Modifier.size(18.dp))
+        DoneKey { vm.closeCinema() }
     }
 }
 
@@ -170,9 +158,13 @@ fun CinemaBody(vm: EditorViewModel, modifier: Modifier) {
     val gt = vm.gradeTarget?.clip?.id
     LaunchedEffect(gt) { vm.cinemaFollow() }
     var tab by rememberSaveable { mutableIntStateOf(0) }
-    val clip = vm.cinemaTarget?.clip
+    // Still showing its clip while the page slides away.
+    var lastClip by remember { mutableStateOf(vm.cinemaTarget?.clip) }
+    var lastRun by remember { mutableStateOf(vm.cinemaRun) }
+    if (vm.cinemaOpen) { lastClip = vm.cinemaTarget?.clip; lastRun = vm.cinemaRun }
+    val clip = lastClip
     val ci = clip?.cinema ?: Cinema()
-    val run = vm.cinemaRun
+    val run = lastRun
     Column(modifier.fillMaxWidth().background(Palette.Bg)) {
         Box(Modifier.padding(horizontal = 8.dp).padding(top = 6.dp)) { ColorTimeline(vm, 78.dp) }
         if (run != null && clip != null) FocusLane(vm, ci, run, clip)
@@ -270,7 +262,7 @@ private fun Working(vm: EditorViewModel, busy: Float) {
             Text(vm.cinemaBusy.ifEmpty { "Starting" }, color = Pro.Text, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             Text("${(busy * 100).toInt()}%", color = Palette.Accent, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.width(6.dp))
-            Icon2(Lucide.X, "Stop") { vm.cancelCinema() }
+            BarKey(Lucide.X, "Stop") { vm.cancelCinema() }
         }
         Box(Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)).background(Hair)) {
             Box(Modifier.fillMaxWidth(busy.coerceIn(0f, 1f)).fillMaxHeight().clip(RoundedCornerShape(2.dp)).background(Palette.Accent))
@@ -287,7 +279,7 @@ private fun AnalyseTab(vm: EditorViewModel, done: Boolean) {
     Text(if (CinemaModels.hexagon == null) "This phone has no supported NPU, so analysis runs on the CPU and takes longer" else "Runs once per file on this phone's NPU", color = Pro.Faint, fontSize = 11.sp, modifier = Modifier.padding(top = 3.dp, start = 2.dp))
     if (!vm.cinemaInstalled) Text("First use downloads the engine, about ${CinemaModels.downloadMb} MB", color = Pro.Faint, fontSize = 11.sp, modifier = Modifier.padding(top = 3.dp, start = 2.dp))
     Spacer(Modifier.height(14.dp))
-    if (vm.cinemaProgress == null) Box(Modifier.fillMaxWidth().height(44.dp).clip(RoundedCornerShape(13.dp)).background(Palette.Accent).clickable { vm.analyseCinema() }, contentAlignment = Alignment.Center) {
+    if (vm.cinemaProgress == null) Box(Modifier.fillMaxWidth().height(44.dp).raised(RoundedCornerShape(15.dp), on = true, elevation = 6.dp).clickable { vm.analyseCinema() }, contentAlignment = Alignment.Center) {
         Text(if (done) "Analyse again" else "Analyse clip", color = Color.Black, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
     }
     if (done) {

@@ -26,6 +26,7 @@ class ExportService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         com.graden.editor.TextFonts.assets = applicationContext.assets
+        com.graden.editor.TextFonts.userDir = java.io.File(applicationContext.filesDir, "fonts")
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CHANNEL, "Export", NotificationManager.IMPORTANCE_LOW))
         val n = notification(0, "Starting")
@@ -52,7 +53,7 @@ class ExportService : Service() {
             PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         }
         return Notification.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.stat_sys_upload)
+            .setSmallIcon(com.graden.editor.R.drawable.stat_graden)
             .setContentTitle("Exporting ${ExportJob.settings?.fileName ?: ""}")
             .setContentText(text)
             .setProgress(100, pct, false)

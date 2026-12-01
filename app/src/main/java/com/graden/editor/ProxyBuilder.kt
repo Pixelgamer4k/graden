@@ -189,8 +189,30 @@ class ProxyBuilder(
         pump()
     }
 
+    /**
+     * While held (the export screen is open) no proxy is made: an export needs every hardware codec the phone has, and
+     * a proxy job running beside a 4K or HDR export can leave it without one. The job that was running is put back at
+     * the front of the queue and starts again when the hold ends.
+     */
+    var held = false
+        set(v) {
+            if (field == v) return
+            field = v
+            if (v) {
+                val j = currentJob
+                if (j != null) {
+                    current?.cancel()
+                    currentTmp?.delete()
+                    current = null
+                    currentJob = null
+                    queue.addFirst(j)
+                    onJob(-1, null, 0)
+                }
+            } else pump()
+        }
+
     private fun pump() {
-        if (current != null) return
+        if (current != null || held) return
         val wait = pausedUntil - android.os.SystemClock.uptimeMillis()
         if (wait > 0) {
             main.removeCallbacks(pumpLater)

@@ -8,8 +8,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -79,29 +79,25 @@ private val Swatches = listOf(
  * caption made from the sound is styled together with the others on its lane unless "Only this" is chosen.
  */
 @Composable
-fun BoxScope.TextPanel(vm: EditorViewModel) {
-    val id = vm.textPanelFor ?: return
+internal fun ColumnScope.TextDock(vm: EditorViewModel) {
+    // Keep showing the last text while the panel slides away.
+    var lastId by remember { mutableStateOf(vm.textPanelFor) }
+    vm.textPanelFor?.let { lastId = it }
+    val id = lastId ?: return
     val cap = vm.captionOf(id)
-    if (cap == null) { vm.textPanelFor = null; return }
-    BackHandler { vm.textPanelFor = null }
+    if (cap == null) { if (vm.textPanelFor == id) vm.textPanelFor = null; return }
     // Captions are styled as a set by default; a text added by hand on its own.
     var lane by remember(id) { mutableStateOf(cap.fromSound) }
     fun edit(f: (Caption) -> Caption) = vm.styleText(id, lane, f)
     // A change made of many steps (a slider) is one undo step.
     val start = { vm.textEditStart() }
     val end = { vm.textEditEnd() }
-    val shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)
-    Column(
-        Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(360.dp).clip(shape).background(Kit.Sheet)
-            .border(1.dp, Kit.Hair, shape).navigationBarsPadding().clickable(enabled = false) {},
-    ) {
-        KGrabber()
-        Row(Modifier.fillMaxWidth().padding(end = 12.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            KTabs(listOf("Text", "Font", "Style", "Animate"), vm.textTab, Modifier.weight(1f)) { vm.textTab = it }
-            if (cap.fromSound) Pill(if (lane) "All captions" else "Only this", lane) { lane = !lane }
-            Spacer(Modifier.width(8.dp))
-            KIconButton(Lucide.Check, "Done", { vm.textPanelFor = null }, filled = true, size = 38.dp)
-        }
+    Row(Modifier.fillMaxWidth().padding(end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        KTabs(listOf("Text", "Font", "Style", "Animate"), vm.textTab, Modifier.weight(1f)) { vm.textTab = it }
+        if (cap.fromSound) Pill(if (lane) "All captions" else "Only this", lane) { lane = !lane }
+        Spacer(Modifier.width(8.dp))
+        DockButton(Lucide.Check, "Done", on = true) { vm.textPanelFor = null }
+    }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Kit.Hair))
         Box(Modifier.fillMaxWidth().weight(1f).padding(horizontal = 16.dp, vertical = 10.dp)) {
             when (vm.textTab) {
@@ -111,7 +107,6 @@ fun BoxScope.TextPanel(vm: EditorViewModel) {
                 else -> AnimTab(vm, id, cap, ::edit, start, end)
             }
         }
-    }
 }
 
 /** An on/off pill, or a choice among a few. */
@@ -162,6 +157,20 @@ private fun FontTab(cap: Caption, edit: ((Caption) -> Caption) -> Unit, start: (
         }
         Spacer(Modifier.height(10.dp))
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+            var tick by remember { mutableIntStateOf(0) }
+            val context = androidx.compose.ui.platform.LocalContext.current
+            // Your own fonts: any .ttf or .otf from the phone, kept in the app for every project.
+            val pick = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
+                if (uri != null) {
+                    val id = TextFonts.add(context, uri)
+                    if (id == null) android.widget.Toast.makeText(context, "That file isn't a font this phone can read", android.widget.Toast.LENGTH_SHORT).show()
+                    else { tick++; edit { it.copy(look = it.look.copy(font = id)) } }
+                }
+            }
+            if (group == "Mine") Box(
+                Modifier.fillMaxWidth().padding(bottom = 8.dp).height(54.dp).clip(RoundedCornerShape(14.dp)).background(Kit.Group).clickable { pick.launch(arrayOf("font/*", "application/x-font-ttf", "application/x-font-otf", "application/octet-stream", "*/*")) },
+                contentAlignment = Alignment.Center,
+            ) { Text(if (tick >= 0) "+  Add a font (.ttf, .otf)" else "", color = Kit.Accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold) }
             val fonts = TextFonts.ALL.filter { it.group == group }
             for (row in fonts.chunked(3)) {
                 Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

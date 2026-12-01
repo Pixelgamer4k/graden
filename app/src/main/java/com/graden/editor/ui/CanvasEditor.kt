@@ -113,7 +113,7 @@ fun BoxScope.CanvasOverlay(vm: EditorViewModel) {
     var guideY by remember { mutableStateOf(Float.NaN) }
     val fill = vm.meta.scaling == "Fill"
     fun aspectOf(c: Clip) = vm.assets[c.assetId]?.let { it.width.toFloat() / it.height.coerceAtLeast(1) } ?: (16f / 9f)
-    fun scaleOf(c: Clip) = c.tf.scale * vm.centreScaleOf(c)
+    fun scaleOf(c: Clip) = vm.shownTf(c).scale * vm.centreScaleOf(c)
 
     Box(
         Modifier.matchParentSize().pointerInput(Unit) {
@@ -170,20 +170,27 @@ fun BoxScope.CanvasOverlay(vm: EditorViewModel) {
                     return@awaitEachGesture
                 }
                 fun contains(c: Clip, p: Offset): Boolean {
-                    val local = CanvasGeo.toLocal(p, w, h, c.tf, scaleOf(c))
-                    return CanvasGeo.crop(CanvasGeo.base(w, h, aspectOf(c), fill), c.tf).contains(local)
+                    val local = CanvasGeo.toLocal(p, w, h, vm.shownTf(c), scaleOf(c))
+                    return CanvasGeo.crop(CanvasGeo.base(w, h, aspectOf(c), fill), vm.shownTf(c)).contains(local)
                 }
                 val under = vm.canvasStack().firstOrNull { contains(it.second, down.position) }?.second
-                var target = vm.canvasClip()?.clip
-                if (target == null || !contains(target, down.position)) target = under
+                // The selected picture takes a drag or pinch that starts on it or on empty canvas (a pinch on a small layer
+                // is often wider than it). One that starts on another picture moves that picture (and selects it): the
+                // layer under the fingers is the one that changes, never another one somewhere else.
+                val selected = vm.canvasClip()?.clip
+                val target = when {
+                    selected == null -> under
+                    under == null || under.id == selected.id || contains(selected, down.position) -> selected
+                    else -> under
+                }
                 var started = false
                 var snappedX = false
                 var snappedY = false
                 var snappedRot = false
                 // The unsnapped values follow the fingers, so a snap can be pulled out of.
-                var rawX = target?.tf?.x ?: 0f
-                var rawY = target?.tf?.y ?: 0f
-                var rawRot = target?.tf?.rot ?: 0f
+                var rawX = target?.let(vm::shownTf)?.x ?: 0f
+                var rawY = target?.let(vm::shownTf)?.y ?: 0f
+                var rawRot = target?.let(vm::shownTf)?.rot ?: 0f
                 // A tap that one of the buttons on the canvas has taken is not a tap on the picture.
                 var takenByButton = false
                 while (true) {
@@ -210,11 +217,11 @@ fun BoxScope.CanvasOverlay(vm: EditorViewModel) {
                     val square = (rawRot / 90f).roundToInt() * 90f
                     val snapR = abs(rawRot - square) < 4f
                     val rot = if (snapR) square else rawRot
-                    val scale = (cur.tf.scale * zoom).coerceIn(0.05f, 20f)
+                    val scale = (vm.shownTf(cur).scale * zoom).coerceIn(0.05f, 20f)
                     // Snapping goes by what is visible: the cropped part, which may not be the middle of the picture.
                     val ss = scale * vm.centreScaleOf(cur)
                     val base = CanvasGeo.base(w, h, aspectOf(cur), fill)
-                    val kept = CanvasGeo.crop(base, cur.tf)
+                    val kept = CanvasGeo.crop(base, vm.shownTf(cur))
                     val d = kept.center - base.center
                     val r = Math.toRadians(rot.toDouble())
                     val offX = ((d.x * cos(r) - d.y * sin(r)) * ss).toFloat()
@@ -256,7 +263,7 @@ fun BoxScope.CanvasOverlay(vm: EditorViewModel) {
                     snappedRot = snapR
                     guideX = gx
                     guideY = gy
-                    vm.setTf(cur.id, cur.tf.copy(x = (nx - offX) / w, y = (ny - offY) / h, scale = scale, rot = rot))
+                    vm.setTf(cur.id, vm.shownTf(cur).copy(x = (nx - offX) / w, y = (ny - offY) / h, scale = scale, rot = rot))
                     ev.changes.forEach { it.consume() }
                 }
                 guideX = Float.NaN
@@ -293,10 +300,10 @@ fun BoxScope.CanvasOverlay(vm: EditorViewModel) {
             }
             val c = sel ?: return@Canvas
             val s = scaleOf(c)
-            val r = CanvasGeo.crop(CanvasGeo.base(w, h, aspectOf(c), fill), c.tf)
+            val r = CanvasGeo.crop(CanvasGeo.base(w, h, aspectOf(c), fill), vm.shownTf(c))
             withTransform({
-                translate(c.tf.x * w, c.tf.y * h)
-                rotate(c.tf.rot, Offset(w / 2, h / 2))
+                translate(vm.shownTf(c).x * w, vm.shownTf(c).y * h)
+                rotate(vm.shownTf(c).rot, Offset(w / 2, h / 2))
                 scale(s, s, Offset(w / 2, h / 2))
             }) {
                 val line = 1.5.dp.toPx() / s

@@ -1,4 +1,8 @@
 package com.graden.editor.ui
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.shape.CircleShape
+
+import com.graden.editor.localOf
 
 import androidx.compose.runtime.getValue
 
@@ -149,7 +153,7 @@ fun laneKeyAt(y: Float, lanes: List<Lane>, slack: Float): Int {
     return lanes.firstOrNull { y >= it.top - slack && y < it.bottom + slack }?.key ?: if (y < top.top) NEW_VIDEO else NEW_AUDIO
 }
 
-private class Geo(
+internal class Geo(
     val dp: Float,
     val rulerH: Float,
     val headerW: Float,
@@ -163,10 +167,13 @@ private class Geo(
 
 private class LaneAnim(val lane: Lane, val top: Animatable<Float, AnimationVector1D>, val height: Animatable<Float, AnimationVector1D>)
 
-private class ClipIcons(val film: VectorPainter, val music: VectorPainter, val image: VectorPainter)
+internal class ClipIcons(val film: VectorPainter, val music: VectorPainter, val image: VectorPainter)
 
-private class Paints(private val density: Density) {
+internal class Paints(private val density: Density) {
     private fun sp(v: Int) = with(density) { v.sp.toPx() }
+    val beat = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD); setShadowLayer(2.5f * density.density, 0f, 0f, 0xE6000000.toInt())
+    }
     val ruler = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color(0xFFA3A7B4).toArgb(); textSize = sp(10); typeface = Typeface.MONOSPACE }
     val rulerMinor = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color(0xFF6C707D).toArgb(); textSize = sp(9); typeface = Typeface.MONOSPACE }
     val bubble = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -200,7 +207,7 @@ fun edgeScrollSpeed(x: Float, left: Float, right: Float, zone: Float, dpPx: Floa
     return (if (f < 0) -1f else 1f) * (50f + 1500f * f * f) * dpPx
 }
 
-private val RULER_STEPS = floatArrayOf(0.1f, 0.25f, 0.5f, 1f, 2f, 5f, 10f, 15f, 30f, 60f, 120f, 300f, 600f, 1800f, 3600f)
+internal val RULER_STEPS = floatArrayOf(0.1f, 0.25f, 0.5f, 1f, 2f, 5f, 10f, 15f, 30f, 60f, 120f, 300f, 600f, 1800f, 3600f)
 private enum class Mode { NONE, SCROLL, LANES, ZOOM, TRIM, MOVE, REORDER }
 
 /**
@@ -261,6 +268,7 @@ fun TimelineView(vm: EditorViewModel, modifier: Modifier = Modifier) {
         }
     }
     if (vm.pxPerSec <= 0f) vm.pxPerSec = g.basePps
+    vm.minPps = g.minPps; vm.maxPps = g.maxPps
     vm.snapPx = 2.5f * g.dp // the magnet catches only when the edge is brought right up to its target
     val decay = remember(density) { splineBasedDecay<Float>(density) }
     val fling = remember { arrayOfNulls<Job>(1) }
@@ -316,9 +324,23 @@ fun TimelineView(vm: EditorViewModel, modifier: Modifier = Modifier) {
         val lanes = layoutLanes(constraints.maxHeight.toFloat(), density, vm.tracks, ghost, vm.laneScale, vm.timelineCompact)
         val target = remember { arrayOf(lanes) }
         target[0] = lanes
+        vm.timelineW = constraints.maxWidth.toFloat()
         // More lanes than fit: they scroll up and down under the ruler.
         vm.laneScrollMax = max(0f, lanes.last().bottom + 10 * g.dp - constraints.maxHeight)
         if (vm.laneScroll > vm.laneScrollMax) vm.laneScroll = vm.laneScrollMax
+        // A docked panel leaves the timeline less height: the lane being worked on is brought into what is left.
+        val docked = vm.dock != null
+        LaunchedEffect(docked, constraints.maxHeight, vm.selectedClipId) {
+            if (!docked) return@LaunchedEffect
+            val lane = target[0].firstOrNull { it.key == vm.selectedClipId?.let(vm::locate)?.trackId } ?: return@LaunchedEffect
+            val pad = 8 * g.dp
+            val want = when {
+                lane.top - vm.laneScroll < g.rulerH + pad -> lane.top - g.rulerH - pad
+                lane.bottom - vm.laneScroll > constraints.maxHeight - pad -> lane.bottom - constraints.maxHeight + pad
+                else -> return@LaunchedEffect
+            }.coerceIn(0f, vm.laneScrollMax)
+            androidx.compose.animation.core.animate(vm.laneScroll, want, 0f, spring(0.95f, 420f)) { v, _ -> vm.laneScroll = v }
+        }
         val previousGhost = remember { intArrayOf(0) }
         val anims = lanes.map { lane ->
             key(lane.key) {
@@ -358,6 +380,24 @@ fun TimelineView(vm: EditorViewModel, modifier: Modifier = Modifier) {
             }
         }
 
+        val timeTap = remember { longArrayOf(0L) }
+        // The beat or flag tapped last and when, and its jump, which waits a moment in case a second tap comes.
+        val markLast = remember { arrayOfNulls<Any>(1) }
+        val markJump = remember { arrayOfNulls<Job>(1) }
+        fun markTap(beat: EditorViewModel.Beat?, flag: Long?) {
+            val key: Any = beat?.let { it.clipId to it.srcUs } ?: flag ?: return
+            if (markJump[0]?.isActive == true && markLast[0] == key) {
+                markJump[0]?.cancel()
+                if (beat != null) vm.removeBeat(beat.clipId, beat.srcUs) else if (flag != null) vm.removeMarker(flag)
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                return
+            }
+            markJump[0]?.cancel()
+            markLast[0] = key
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            markJump[0] = scope.launch { delay(280); vm.seek(beat?.timeUs ?: flag!!) }
+        }
+
         // Held in remember so its identity never changes: a new lambda would restart pointer input and
         // cut off a drag in progress every time the timeline recomposes (which a drag itself causes).
         val gesture = remember<suspend PointerInputScope.() -> Unit>(vm) {
@@ -376,10 +416,18 @@ fun TimelineView(vm: EditorViewModel, modifier: Modifier = Modifier) {
                     // Lanes are laid out unscrolled, so the touch is shifted into their space.
                     val downInLanes = down.position.copy(y = down.position.y + vm.laneScroll)
                     val onLanes = down.position.y > g.rulerH
-                    val handle = if (onLanes) hitHandle(vm, g, target[0], cx, downInLanes) else 0
                     val overHeader = onLanes && down.position.x < g.headerW
+                    // A tap on a beat or a flag, on the ruler, goes to it; two taps take it away.
+                    val onTime = down.position.y < 22 * g.dp && abs(down.position.x - cx) < 46 * g.dp
+                    val beatAt = if (!onTime && down.position.x > g.headerW) hitBeat(vm, g, cx, down.position) else null
+                    val flagAt = if (!onTime && beatAt == null && down.position.x > g.headerW) hitFlag(vm, g, cx, down.position) else null
                     // A tap on a cut's "+" or on its transition bar opens the transition picker.
                     val junction = if (onLanes && !overHeader) hitJunction(vm, g, target[0], cx, downInLanes) else null
+                    // A tap on one of the selected clip's keyframe diamonds puts the playhead on it.
+                    val keyAt = if (onLanes && !overHeader) hitKey(vm, g, target[0], cx, downInLanes) else null
+                    // Squarely on the "+" or on a diamond, that wins over the trim handle the clip's edge has there.
+                    val onMark = (junction != null && hitJunction(vm, g, target[0], cx, downInLanes, tight = true) != null) || keyAt != null
+                    val handle = if (onLanes && !onMark) hitHandle(vm, g, target[0], cx, downInLanes) else 0
                     val hit = if (onLanes && !overHeader) hitClip(vm, target[0], cx, downInLanes) else null
                     // A lane (other than the base) is picked up by holding its header or any empty part of it. The
                     // header alone is not enough: it lies along the screen edge, where the system's back gesture can take the touch.
@@ -408,7 +456,14 @@ fun TimelineView(vm: EditorViewModel, modifier: Modifier = Modifier) {
                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             }
                             1 -> {
-                                if (junction != null) vm.openFx(junction, EditorViewModel.FxSlot.TRANSITION)
+                                if (keyAt != null) { vm.seek(keyAt); haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
+                                else if (beatAt != null || flagAt != null) markTap(beatAt, flagAt)
+                                else if (onTime) {
+                                    // Two taps on the playhead's time plant a flag there (or take it away).
+                                    val now = android.os.SystemClock.uptimeMillis()
+                                    if (now - timeTap[0] < 350L) { timeTap[0] = 0L; vm.toggleMarker(); haptics.performHapticFeedback(HapticFeedbackType.LongPress) } else timeTap[0] = now
+                                }
+                                else if (junction != null) vm.openFx(junction, EditorViewModel.FxSlot.TRANSITION)
                                 // A tap on an empty part of a lane is a tap on nothing (it deselects); on a header it does nothing.
                                 else if (!overHeader) vm.tapClip(hit)
                                 return@awaitEachGesture
@@ -499,7 +554,14 @@ fun TimelineView(vm: EditorViewModel, modifier: Modifier = Modifier) {
                     when (mode) {
                         Mode.TRIM -> vm.trimEnd()
                         Mode.MOVE -> vm.moveEnd()
-                        Mode.NONE -> if (junction != null) vm.openFx(junction, EditorViewModel.FxSlot.TRANSITION) else vm.tapClip(hit)
+                        Mode.NONE -> if (keyAt != null) { vm.seek(keyAt); haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
+                                else if (beatAt != null || flagAt != null) markTap(beatAt, flagAt)
+                                else if (onTime) {
+                                    // Two taps on the playhead's time plant a flag there (or take it away).
+                                    val now = android.os.SystemClock.uptimeMillis()
+                                    if (now - timeTap[0] < 350L) { timeTap[0] = 0L; vm.toggleMarker(); haptics.performHapticFeedback(HapticFeedbackType.LongPress) } else timeTap[0] = now
+                                }
+                            else if (junction != null) vm.openFx(junction, EditorViewModel.FxSlot.TRANSITION) else vm.tapClip(hit)
                         Mode.LANES -> Unit
                         Mode.REORDER -> vm.reorderEnd()
                         else -> {
@@ -531,6 +593,8 @@ fun TimelineView(vm: EditorViewModel, modifier: Modifier = Modifier) {
             val tracks = vm.tracks
             val ph = vm.playheadUs
             val moving = vm.movingClipId
+            val selectedId = vm.selectedClipId
+            val beats = vm.beats
             vm.waves.version // redraw when a waveform arrives
             val thumbVersion = thumbTick.intValue // and, at most three times a second, when filmstrip pictures do
             val cx = size.width / 2f
@@ -580,14 +644,21 @@ fun TimelineView(vm: EditorViewModel, modifier: Modifier = Modifier) {
             val gapAt = held?.startUs ?: 0L
             val gapPx = if (held != null && !ownSlot) min((held.durationUs / usPerPx).toFloat(), 150 * g.dp) * room.value else 0f
 
+            // The cut marks, gathered as the lanes are drawn and drawn last, over the selection frame.
+            val junctions = ArrayList<Pair<Rect, com.graden.editor.Fx?>>()
             clipRect(top = g.rulerH) {
             // Lanes and their clips
             for (la in anims) {
                 val top = (la.top.value - sc)
                 val h = la.height.value
                 if (h < 2f) continue
-                drawRect(Palette.Lane, Offset(0f, top), Size(size.width, h))
-                drawLine(Palette.Line, Offset(0f, top + h), Offset(size.width, top + h), hair)
+                // Each lane a recessed band, with a soft shadow falling in from its top edge and a faint lit
+                // edge at its foot, separated from the next by a sliver of the dark ground.
+                drawRect(Color(0xFF07080A), Offset(0f, top), Size(size.width, h))
+                drawRect(Palette.Lane, Offset(0f, top + 1.5f * g.dp), Size(size.width, h - 3f * g.dp))
+                drawRect(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.45f), Color.Transparent), top + 1.5f * g.dp, top + 9 * g.dp),
+                    Offset(0f, top + 1.5f * g.dp), Size(size.width, 7.5f * g.dp))
+                drawLine(Color.White.copy(alpha = 0.04f), Offset(0f, top + h - 1.5f * g.dp), Offset(size.width, top + h - 1.5f * g.dp), hair)
                 val track = tracks.firstOrNull { it.id == la.lane.key } ?: continue
                 val audioIndex = if (track.video) 0 else tracks.filter { !it.video }.indexOf(track)
                 // Only the clips in view, found by halving the lane's clips in time order rather than walking all of them.
@@ -607,7 +678,7 @@ fun TimelineView(vm: EditorViewModel, modifier: Modifier = Modifier) {
                         continue
                     }
                     val a = assets[clip.assetId]
-                    val peaks = a?.let(vm.waves::get)
+                    val peaks = a?.let(vm.waves::wave)
                     val alt = audioIndex % 2 == 1
                     val norm = if (clip.snd.normalize) vm.normalizeGain(clip) else 1f
                     val bx0 = xOf(clip.startUs) + push
@@ -616,6 +687,7 @@ fun TimelineView(vm: EditorViewModel, modifier: Modifier = Modifier) {
                     val bh = h - 6 * g.dp
                     val lifted = clip.id == moving
                     val rev = vm.reversing[clip.id]
+                    val selected = clip.id == selectedId
                     // A clip looks the same from frame to frame while the timeline scrolls; it is recorded once and
                     // only moved, which keeps scrolling and playback light. Anything changing (a drag, a reversal in
                     // progress) is drawn as it is.
@@ -623,23 +695,23 @@ fun TimelineView(vm: EditorViewModel, modifier: Modifier = Modifier) {
                     // whose pictures have not all arrived yet is recorded again as they land, then stays as it is.
                     var missing = false
                     // No filmstrip on a compact (landscape) timeline: the clip is its colour, name and waveform.
-                    val thumb: ((Long) -> androidx.compose.ui.graphics.ImageBitmap?)? = if (compact) null else a?.takeIf { !it.isAudio }?.let { asset ->
+                    val thumb: ((Long) -> androidx.compose.ui.graphics.ImageBitmap?)? = if (compact || !track.video) null else a?.takeIf { !it.isAudio }?.let { asset ->
                         val px = vm.proxies[asset.id]
                         if (asset.isImage || px != null) { us -> vm.thumbs.get(asset, us, px).also { if (it == null) missing = true } } else null
                     }
                     val key = ClipDrawKey(
-                        clip.copy(startUs = 0L, transition = null, animIn = null, animOut = null, tf = com.graden.editor.Tf(), grade = com.graden.editor.Grade()),
+                        clip.copy(startUs = 0L, transition = null, animIn = null, animOut = null, tf = com.graden.editor.Tf(), grade = com.graden.editor.Grade(), beats = emptyList()),
                         a, peaks, track.video, alt, ((bx1 - bx0) * 2).roundToInt(), (bh * 2).roundToInt(), norm, usPerPx,
-                        if (clip.id in thumbsDone) -1 else thumbVersion,
+                        if (clip.id in thumbsDone) -1 else thumbVersion, selected,
                     )
                     val cached = !lifted && rev == null && clipNodes.draw(this, clip.id, key, bx0, by, bx1 - bx0, bh) {
                         missing = false
-                        drawClipBlock(g, paints, path, icons, a, peaks, track.video, alt, clip.inUs, clip.durationUs, 0f, bx1 - bx0, 0f, bh, usPerPx, false, clip.snd, norm, clip.speed, null, thumb)
+                        drawClipBlock(g, paints, path, icons, a, peaks, track.video, alt, clip.inUs, clip.durationUs, 0f, bx1 - bx0, 0f, bh, usPerPx, false, clip.snd, norm, clip.speed, null, thumb, clip.blend, selected)
                         if (missing || thumb == null) thumbsDone.remove(clip.id) else thumbsDone.add(clip.id)
                     }
                     if (!cached) drawClipBlock(
                         g, paints, path, icons, a, peaks, track.video, alt, clip.inUs, clip.durationUs,
-                        bx0, bx1, by, bh, usPerPx, lifted, clip.snd, norm, clip.speed, rev, thumb,
+                        bx0, bx1, by, bh, usPerPx, lifted, clip.snd, norm, clip.speed, rev, thumb, clip.blend, selected,
                     )
                 }
                 // On every cut of a video lane: a "+" to add a transition, or the transition that is there.
@@ -650,8 +722,8 @@ fun TimelineView(vm: EditorViewModel, modifier: Modifier = Modifier) {
                     val prev = laneClips.getOrNull(ci - 1)?.takeIf { it.endUs == clip.startUs } ?: continue
                     // A transition already there always shows; the bare "+" is put away while editing (see cutMarksHidden).
                     if (vm.cutMarksHidden && clip.transition == null) continue
-                    val box = junctionBox(g, clip, prev, top, xOf(clip.startUs), usPerPx) ?: continue
-                    drawJunction(g, paints, box, clip.transition)
+                    val box = junctionBox(g, clip, prev, top, h, xOf(clip.startUs), usPerPx) ?: continue
+                    junctions.add(box to clip.transition)
                 }
             }
 
@@ -664,15 +736,15 @@ fun TimelineView(vm: EditorViewModel, modifier: Modifier = Modifier) {
 
             // Clips slide under the track headers rather than being chopped off by them: a shadow falls from
             // the header's edge onto the lane and fades out, so a clip passing beneath visibly continues.
-            val shade = 22 * g.dp
-            for (la in anims) {
-                val h = la.height.value
-                if (h < 2f) continue
-                drawRect(
-                    Brush.horizontalGradient(listOf(Color.Black.copy(alpha = 0.6f), Color.Transparent), g.headerW, g.headerW + shade),
-                    Offset(g.headerW, (la.top.value - sc)), Size(shade, h),
-                )
-            }
+            // One band down the whole height, easing out over several steps, so it reads as a real soft shadow.
+            val shade = 26 * g.dp
+            drawRect(
+                Brush.horizontalGradient(
+                    0f to Color.Black.copy(alpha = 0.55f), 0.35f to Color.Black.copy(alpha = 0.25f), 0.7f to Color.Black.copy(alpha = 0.07f), 1f to Color.Transparent,
+                    startX = g.headerW, endX = g.headerW + shade,
+                ),
+                Offset(g.headerW, g.rulerH), Size(shade, size.height - g.rulerH),
+            )
 
             // Where the dragged clip would land. On V0: a thin bar at the cut, which becomes an open slot once
             // the clips have moved aside. On other lanes: an outlined slot where it will sit.
@@ -711,13 +783,39 @@ fun TimelineView(vm: EditorViewModel, modifier: Modifier = Modifier) {
                 val top = (selLane.top.value - sc) + 3 * g.dp
                 val h = selLane.height.value - 6 * g.dp
                 val side = vm.trimSide
-                drawSelection(g, path, x0, x1, top, h, side)
+                drawSelection(g, path, x0, x1, top, h, side, if (vm.actionBar) Palette.Accent else Color.White)
+                // Trim on a photo points its edges out: the handles turn accent with arrows out to either side, and settle.
+                val flash = vm.edgeFlash
+                if (flash > 0f) {
+                    val beat = flash * (0.55f + 0.45f * kotlin.math.cos((1f - flash) * 18f))
+                    val ink = Palette.Accent.copy(alpha = beat.coerceIn(0f, 1f))
+                    drawRoundRect(ink, Offset(x0 - g.handleW, top - 3 * g.dp), Size(x1 - x0 + 2 * g.handleW, h + 6 * g.dp), CornerRadius(9 * g.dp), style = Stroke(3f * g.dp))
+                    for (s in listOf(-1f, 1f)) {
+                        val ax = (if (s < 0) x0 - g.handleW else x1 + g.handleW) + s * (9 + 5 * (1f - flash)) * g.dp
+                        val ay = top + h / 2
+                        drawLine(ink, Offset(ax, ay - 6 * g.dp), Offset(ax + s * 6 * g.dp, ay), 2.5f * g.dp, cap = StrokeCap.Round)
+                        drawLine(ink, Offset(ax, ay + 6 * g.dp), Offset(ax + s * 6 * g.dp, ay), 2.5f * g.dp, cap = StrokeCap.Round)
+                    }
+                }
+                // Its keyframes, as small diamonds along the bottom of the clip.
+                val onKey = vm.keyHere()
+                for (kf in sel.clip.keys) {
+                    val kx = xOf(sel.startUs + sel.clip.localOf(kf))
+                    if (kx < x0 - 1 || kx > x1 + 1) continue
+                    val here = onKey != null && kf.srcUs == onKey.srcUs
+                    val ky = top + h - 8 * g.dp
+                    val r = (if (here) 6f else 4.5f) * g.dp
+                    val d = Path().apply { moveTo(kx, ky - r); lineTo(kx + r * 0.72f, ky); lineTo(kx, ky + r); lineTo(kx - r * 0.72f, ky); close() }
+                    drawPath(d, if (here) Palette.Accent else Color.White)
+                    drawPath(d, Color.Black.copy(alpha = 0.6f), style = Stroke(1f * g.dp))
+                }
                 // While an edge is pulled: a one-pixel line at its exact time, from the ruler down through every lane,
                 // to line it up against anything (the magnet's guide is drawn over it when it snaps).
                 if (side != 0) {
                     val ex = if (side < 0) x0 else xOf(sel.startUs + sel.clip.durationUs)
                     drawLine(Color.White.copy(alpha = 0.9f), Offset(ex, g.rulerH), Offset(ex, size.height), 1f)
                 }
+                // While trimming the "+" marks are put away; otherwise they stay above the frame.
                 if (side != 0) {
                     // While trimming, the clip's length rides above the edge being pulled.
                     val label = "%.1fs".format(sel.clip.durationUs / 1e6)
@@ -729,6 +827,18 @@ fun TimelineView(vm: EditorViewModel, modifier: Modifier = Modifier) {
                 }
             }
 
+            }
+            clipRect(top = g.rulerH) { for ((box, tr) in junctions) drawJunction(g, paints, box, tr) }
+
+            // Flags: the same in blue.
+            vm.markers.forEachIndexed { i, m ->
+                val x = xOf(m)
+                if (x > -40 * g.dp && x < size.width + 10 * g.dp) drawFlag(g, paints, x, size.height, i + 1)
+            }
+
+            // Beats: faint lines through every layer, each from its point and number on the ruler.
+            if (beats.isNotEmpty()) drawBeats(g, paints, vm.beatList, moving, size.height, ::xOf) { id ->
+                vm.locate(id)?.let { l -> anims.firstOrNull { it.lane.key == l.trackId } }?.let { (it.top.value - sc + 3 * g.dp) to (it.top.value - sc + it.height.value - 3 * g.dp) }
             }
 
             // The picked-up clip rides centred under the fingertip as a small tag.
@@ -786,40 +896,80 @@ fun TimelineView(vm: EditorViewModel, modifier: Modifier = Modifier) {
         // Track headers
         // The headers run down the left edge of the screen, where the system's back gesture would
         // otherwise take touches away; this strip is kept for the app so a lane can be held and dragged.
-        Box(Modifier.padding(top = 34.dp).width(46.dp).fillMaxHeight().systemGestureExclusion())
-        Box(Modifier.fillMaxSize().padding(top = 34.dp).clipToBounds()) {
+        val rulerDp = with(density) { g.rulerH.toDp() }
+        Box(Modifier.padding(top = rulerDp).width(46.dp).fillMaxHeight().systemGestureExclusion())
+        // One dark strip behind every header (clips slide under it), drawn once, so no header's shadow is cut off by
+        // the next one; its right edge fades into the lanes instead of ending in a hard line.
+        Box(
+            Modifier.padding(top = rulerDp).width(70.dp).fillMaxHeight().background(
+                Brush.horizontalGradient(
+                    0f to Color(0xFF07080A), 0.62f to Color(0xFF07080A), 0.72f to Color(0xD907080A), 0.82f to Color(0x8007080A),
+                    0.91f to Color(0x3007080A), 1f to Color.Transparent,
+                )
+            )
+        )
+        Box(Modifier.fillMaxSize().padding(top = rulerDp).clipToBounds()) {
         for (la in anims) key(la.lane.key) {
             val id = la.lane.key
             val h = la.height.value
+            // A short lane's tag has a shape of its own: a small tile (never a pill), with its colour as a bar inside it.
+            val low = h <= 46 * g.dp
+            val lowH = with(density) { h.toDp() }
+            val tag = RoundedCornerShape(if (low) (lowH * 0.22f).coerceIn(4.dp, 9.dp) else 10.dp)
             if (h >= 2f) Column(
-                Modifier.offset { IntOffset(0, (la.top.value - vm.laneScroll - g.rulerH).roundToInt()) }.width(46.dp).height(with(density) { h.toDp() })
-                    .background(if (id == vm.reorderingTrack) Color(0xFF3A2A18) else Palette.Header).alpha(if (id < 0) 0.5f else 1f)
-                    .drawBehind { drawLine(Palette.Line, Offset(size.width, 0f), Offset(size.width, size.height), 1.dp.toPx()) },
+                Modifier.offset { IntOffset(0, (la.top.value - vm.laneScroll - g.rulerH).roundToInt()) }.width(46.dp).height(lowH)
+                    .padding(horizontal = 3.dp, vertical = if (low) (lowH * 0.07f).coerceIn(1.dp, 3.dp) else 3.dp)
+                    .then(if (id == vm.reorderingTrack) Modifier.raised(tag, on = true) else Modifier.raised(tag, elevation = if (low) 2.dp else 3.dp))
+                    .alpha(if (id < 0) 0.5f else 1f)
+                    // A coloured edge says what the lane holds: blue for pictures, green for sound.
+                    .drawBehind {
+                        val ink = if (la.lane.video) Palette.VideoLabel else Palette.AudioLabel
+                        if (!low) drawRect(ink, Offset.Zero, Size(3.dp.toPx(), size.height))
+                        else {
+                            val bw = 2.5.dp.toPx(); val bh = size.height * 0.56f
+                            drawRoundRect(ink, Offset(4.dp.toPx(), (size.height - bh) / 2), Size(bw, bh), CornerRadius(bw / 2))
+                        }
+                    },
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
             ) {
-                Text(
-                    when (id) {
-                        NEW_VIDEO -> vm.nextName(true)
-                        NEW_AUDIO -> vm.nextName(false)
-                        else -> vm.labelOf(id)
-                    },
-                    color = if (la.lane.video) Palette.VideoLabel else Palette.AudioLabel,
-                    fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace,
-                )
-                if (id >= 0 && h > 30 * g.dp) {
-                    // One easy target per lane: a pill showing what is set (locked, hidden, muted); tapped, it opens
-                    // large switches for all three beside the header. The lane stays the size it is.
-                    LaneControls(vm, id, la.lane.video, if (la.lane.video) vm.laneHasSound(id) else true)
+                val label = when (id) {
+                    NEW_VIDEO -> vm.nextName(true)
+                    NEW_AUDIO -> vm.nextName(false)
+                    else -> vm.labelOf(id)
+                }
+                val ink = if (la.lane.video) Palette.VideoLabel else Palette.AudioLabel
+                val sound = if (la.lane.video) vm.laneHasSound(id) else true
+                // A tall lane: the name over its lock / hide / mute button. A short one (landscape): side by side, so the
+                // button is always there and always inside the card.
+                if (!low) {
+                    Text(label, color = ink, fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                    if (id >= 0) LaneControls(vm, id, la.lane.video, sound)
+                } else Row(Modifier.fillMaxSize().padding(start = 8.dp, end = 1.dp), verticalAlignment = Alignment.CenterVertically) {
+                    // Sized from the lane, not the font setting: it always fits.
+                    val fs = with(density) { ((lowH * 0.36f).coerceIn(8.dp, 11.dp) * (if (label.length > 2) 0.76f else 1f)).toSp() }
+                    Text(label, color = ink, fontSize = fs, lineHeight = fs, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 1, softWrap = false,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center, modifier = Modifier.weight(1f))
+                    if (id >= 0) LaneControls(vm, id, la.lane.video, sound, inline = true)
                 }
             }
         }
+        }
+        // The clip's action bar, after a second tap on it; hidden while it is dragged or trimmed. It stays inside the
+        // lanes' area: over its clip, or under it when the clip is at the top, never over the playback buttons.
+        val bar = vm.actionBar && vm.dock == null && vm.movingClipId == null && vm.trimSide == 0 && vm.drop == null
+        val barClip = remember { mutableStateOf<Long?>(null) }
+        if (bar) barClip.value = vm.selectedClipId
+        barClip.value?.let(vm::locate)?.let { l ->
+            anims.firstOrNull { it.lane.key == l.trackId }?.let { la ->
+                ClipActionBar(vm, l, bar, g.rulerH, g.headerW, { la.top.value - vm.laneScroll }, { la.height.value })
+            }
         }
     }
 }
 
 /** A lane's state at a glance, and the way to its switches. */
 @Composable
-private fun LaneControls(vm: EditorViewModel, id: Int, visual: Boolean, sound: Boolean) {
+private fun LaneControls(vm: EditorViewModel, id: Int, visual: Boolean, sound: Boolean, inline: Boolean = false) {
     val locked = id in vm.lockedTracks
     val hidden = id in vm.hiddenTracks
     val muted = id in vm.mutedTracks
@@ -828,14 +978,18 @@ private fun LaneControls(vm: EditorViewModel, id: Int, visual: Boolean, sound: B
     val shape = RoundedCornerShape(9.dp)
     Box {
         Row(
-            Modifier.padding(top = 3.dp).width(38.dp).height(22.dp).clip(shape)
-                .background(if (open) Palette.Accent.copy(alpha = 0.3f) else if (any) Palette.Accent.copy(alpha = 0.16f) else Color(0xFF26272E))
-                .border(1.dp, if (any || open) Palette.Accent.copy(alpha = 0.7f) else Color(0x24FFFFFF), shape)
+            // Short: the tag's whole right part is the button, with only its sign drawn.
+            (if (inline) Modifier.width(14.dp).fillMaxHeight().clip(RoundedCornerShape(5.dp)).background(if (open) Palette.Accent.copy(alpha = 0.3f) else Color.Transparent)
+            else Modifier.padding(top = 2.dp).width(30.dp).height(17.dp).clip(shape)
+                .background(if (open) Palette.Accent.copy(alpha = 0.3f) else if (any) Palette.Accent.copy(alpha = 0.16f) else Color.Black.copy(alpha = 0.22f)))
                 .clickable { open = true },
             horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (!any) Icon(Lucide.Settings, "Track settings", tint = Palette.TextDim, modifier = Modifier.size(12.dp))
-            else {
+            if (!any) Icon(Lucide.Settings, "Track settings", tint = Palette.TextDim, modifier = Modifier.size(if (inline) 11.dp else 12.dp))
+            else if (inline) {
+                // One small sign is all that fits: what matters most of what is set.
+                Icon(if (locked) Lucide.Lock else if (visual && hidden) Lucide.EyeOff else Lucide.VolumeX, "Track settings", tint = Palette.Accent, modifier = Modifier.size(10.dp))
+            } else {
                 if (locked) Icon(Lucide.Lock, "Locked", tint = Palette.Accent, modifier = Modifier.size(11.dp))
                 if (visual && hidden) Icon(Lucide.EyeOff, "Hidden", tint = Palette.Accent, modifier = Modifier.size(11.dp))
                 if (sound && muted) Icon(Lucide.VolumeX, "Muted", tint = Palette.Accent, modifier = Modifier.size(11.dp))
@@ -906,18 +1060,19 @@ private val secondsLabels = HashMap<Long, String>()
 private fun secondsLabel(us: Long): String = secondsLabels.getOrPut(us / 100_000L) { "%.1fs".format(us / 1e6) }
 
 /** Everything a clip block's look depends on, apart from where it is. */
-private data class ClipDrawKey(
-    val clip: Clip, val asset: MediaAsset?, val peaks: ByteArray?, val video: Boolean, val alternate: Boolean,
+internal data class ClipDrawKey(
+    val clip: Clip, val asset: MediaAsset?, val peaks: com.graden.editor.Wave?, val video: Boolean, val alternate: Boolean,
     val halfW: Int, val halfH: Int, val norm: Float, val usPerPx: Double,
     /** -1 once all its filmstrip pictures are in; until then the thumbnail cache's version, so it is redrawn as they land. */
     val thumbs: Int,
+    val selected: Boolean,
 )
 
 /**
  * Clip blocks recorded as GPU display lists. Each is recorded when its look changes and otherwise only drawn at its
  * new place, a single call; lists not used for a couple of seconds are let go.
  */
-private class ClipNodes {
+internal class ClipNodes {
     private class Entry(var key: Any, val node: android.graphics.RenderNode, var usedAt: Long)
     private val map = HashMap<Long, Entry>()
     private var frame = 0L
@@ -978,14 +1133,18 @@ private class ClipNodes {
     }
 }
 
-private fun DrawScope.drawClipBlock(
-    g: Geo, paints: Paints, path: Path, icons: ClipIcons, a: MediaAsset?, peaks: ByteArray?, video: Boolean, alternate: Boolean, inUs: Long, durationUs: Long,
+internal fun DrawScope.drawClipBlock(
+    g: Geo, paints: Paints, path: Path, icons: ClipIcons, a: MediaAsset?, peaks: com.graden.editor.Wave?, video: Boolean, alternate: Boolean, inUs: Long, durationUs: Long,
     x0: Float, x1: Float, laneTop: Float, laneH: Float, usPerPx: Double, lifted: Boolean,
     snd: com.graden.editor.Snd = com.graden.editor.Snd(), norm: Float = 1f, speed: Float = 1f,
     /** How far its reversed copy has got, while one is being made. */
     reversing: Float? = null,
     /** The clip's picture at a source time, for the filmstrip; null draws a plain block. */
     thumb: ((Long) -> androidx.compose.ui.graphics.ImageBitmap?)? = null,
+    /** Its blend mode, shown as a badge when it is not Normal. */
+    blend: Int = 0,
+    /** Its sound graph is in the app's orange while it is the selected clip. */
+    selected: Boolean = false,
 ) {
     // The waveform is drawn as it will be heard: scaled by volume, shaped by the fades, flat when muted.
     val level = if (snd.muted) 0f else snd.volume * norm
@@ -1009,7 +1168,12 @@ private fun DrawScope.drawClipBlock(
     val vx0 = max(x0, -g.corner)
     val vx1 = min(x1, size.width + g.corner)
     val r = CornerRadius(min(g.corner, w / 2))
-    val split = if (video && !image) top + h * 0.56f else top + h
+    // A drop shadow under the clip, so it sits on the lane rather than being painted on it.
+    if (!lifted) {
+        drawRoundRect(Color.Black.copy(alpha = 0.35f), Offset(vx0, top + 1.5f * g.dp), Size(vx1 - vx0, h), r)
+        drawRoundRect(Color.Black.copy(alpha = 0.2f), Offset(vx0 - 0.5f * g.dp, top + 2.5f * g.dp), Size(vx1 - vx0 + g.dp, h), r)
+    }
+    val split = if (video && !image) top + h * 0.44f else top + h
     path.rewind()
     path.addRoundRect(RoundRect(Rect(x0, top, x1, top + h), r))
     clipPath(path) {
@@ -1034,18 +1198,25 @@ private fun DrawScope.drawClipBlock(
             }
             // A soft shade along the top keeps the name readable over the pictures; a hairline marks the sound part.
             val shade = min(20 * g.dp, stripH)
-            drawRect(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.6f), Color.Transparent), top, top + shade), Offset(vx0, top), Size(vx1 - vx0, shade))
+            drawRect(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.6f), Color.Black.copy(alpha = if (stripH < 26 * g.dp) 0.3f else 0f)), top, top + shade), Offset(vx0, top), Size(vx1 - vx0, shade))
         }
         if (lifted) {
             // Picked up: only a faint footprint stays behind until the clip is dropped.
         } else if (video && split < top + h) {
             drawRect(VideoAudioHalf, Offset(vx0, split), Size(vx1 - vx0, top + h - split))
-            val mid = (split + top + h) / 2
-            if (peaks != null) drawWave(peaks, inUs, x0, vx0, vx1, mid, (top + h - split) / 2 - 2 * g.dp, usPerPx * speed, 2 * g.dp, VideoWave, env)
+            val base = top + h - 1.5f * g.dp
+            val ink = if (selected) Palette.Accent else VideoWave
+            if (peaks != null) drawWaveGraph(peaks, inUs.toDouble(), x0, vx0, vx1, base, base - split - g.dp, usPerPx * speed, ink, WaveLevel { us, v -> heardHeight(v * env(us)) })
             // No waveform yet, or a file with no sound: a flat line, so the sound half never just vanishes.
-            else drawLine(VideoWave.copy(alpha = if (a?.hasAudio == true) 0.5f else 0.28f), Offset(vx0, mid), Offset(vx1, mid), g.dp)
+            else drawLine(ink.copy(alpha = if (a?.hasAudio == true) 0.5f else 0.28f), Offset(vx0, base), Offset(vx1, base), g.dp)
         } else if (!video && peaks != null) {
-            drawWave(peaks, inUs, x0, vx0, vx1, top + h / 2, h / 2 - 3 * g.dp, usPerPx * speed, 2 * g.dp, AudioWave.copy(alpha = 0.55f), env)
+            val base = top + h - 1.5f * g.dp
+            // On a tall lane the graph stays under the name; on a short one it has the whole height, quieter behind it.
+            val tall = h > 40 * g.dp
+            drawWaveGraph(
+                peaks, inUs.toDouble(), x0, vx0, vx1, base, if (tall) h - 20 * g.dp else h - 5 * g.dp, usPerPx * speed,
+                if (selected) Palette.Accent else if (alternate) AudioAltInk else AudioWave, WaveLevel { us, v -> heardHeight(v * env(us)) }, fill = if (tall) 0.44f else 0.32f,
+            )
         }
         // Fade ramps, as lines across the sound from silence up to full.
         if (!lifted && (snd.fadeInUs > 0 || snd.fadeOutUs > 0)) {
@@ -1054,22 +1225,28 @@ private fun DrawScope.drawClipBlock(
             if (snd.fadeInUs > 0) drawLine(ink, Offset(x0, top + h), Offset(x0 + (snd.fadeInUs / usPerPx).toFloat(), soundTop), 1.3f * g.dp)
             if (snd.fadeOutUs > 0) drawLine(ink, Offset(x1, top + h), Offset(x1 - (snd.fadeOutUs / usPerPx).toFloat(), soundTop), 1.3f * g.dp)
         }
-        if (w > 44 * g.dp && h > 20 * g.dp && a != null && !lifted) drawIntoCanvas { c ->
+        if (w > 44 * g.dp && h > 11 * g.dp && a != null && !lifted) drawIntoCanvas { c ->
             // The name sits at the clip's start and stays there, small and in a tint of the clip's own colour,
             // so it scrolls away with the clip instead of hanging on screen. The length sits at the clip's end.
             val ink = if (image) PictureInk else if (video) VideoInk else if (alternate) AudioAltInk else AudioInk
-            val tx = x0 + 9 * g.dp
-            val baseline = top + 14 * g.dp
+            // On a short lane everything is drawn smaller and sits in the middle of the picture part.
+            val k = 0.72f + 0.28f * ((h / g.dp - 14f) / 32f).coerceIn(0f, 1f)
+            val full = paints.label.textSize
+            paints.label.textSize = full * k
+            val part = (if (video) split else top + h) - top
+            val baseline = top + min(14 * g.dp, part / 2 + full * k * 0.35f)
+            val tx = x0 + (4 + 5 * k) * g.dp
             val glyph = if (image) icons.image else if (video) icons.film else icons.music
-            translate(tx, baseline - 9 * g.dp) {
-                with(glyph) { draw(Size(10.5f * g.dp, 10.5f * g.dp), colorFilter = ColorFilter.tint(ink)) }
+            val gs = 10.5f * g.dp * k
+            translate(tx, baseline - 9 * g.dp * k) {
+                with(glyph) { draw(Size(gs, gs), colorFilter = ColorFilter.tint(ink)) }
             }
             paints.label.color = ink.toArgb()
             // A changed speed, and playing backwards, show as badges before the name.
-            var nameX = tx + 15 * g.dp
+            var nameX = tx + 15 * g.dp * k
             fun badge(tag: String) {
                 val tw = paints.label.measureText(tag)
-                drawRoundRect(Palette.Accent, Offset(nameX - 2 * g.dp, baseline - 9.5f * g.dp), Size(tw + 8 * g.dp, 12.5f * g.dp), CornerRadius(4 * g.dp))
+                drawRoundRect(Palette.Accent, Offset(nameX - 2 * g.dp, baseline - 9.5f * g.dp * k), Size(tw + 8 * g.dp, 12.5f * g.dp * k), CornerRadius(4 * g.dp * k))
                 paints.label.color = Color.Black.toArgb()
                 c.nativeCanvas.drawText(tag, nameX + 2 * g.dp, baseline, paints.label)
                 paints.label.color = ink.toArgb()
@@ -1077,13 +1254,20 @@ private fun DrawScope.drawClipBlock(
             }
             if (a.isReversed) badge("REV")
             if (speed != 1f) badge(if (speed >= 1f) "%.1f×".format(speed) else "%.2f×".format(speed))
+            if (blend != com.graden.editor.Blend.NORMAL) badge(com.graden.editor.Blend.name(blend).uppercase())
             c.nativeCanvas.drawText(a.name, nameX, baseline, paints.label)
+            paints.label.textSize = full
             if (w > 110 * g.dp && h > 38 * g.dp) {
                 paints.duration.color = ink.copy(alpha = 0.7f).toArgb()
                 c.nativeCanvas.drawText("%.1fs".format(durationUs / 1e6), x1 - 7 * g.dp, (if (video) split else top + h) - 5 * g.dp, paints.duration)
             }
         }
     }
+    // The light catching the clip's top edge, fading down its sides: a raised tile, not a flat block.
+    if (!lifted) drawRoundRect(
+        Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.30f), Color.White.copy(alpha = 0.06f), Color.Transparent), top, top + h),
+        Offset(x0 + 0.5f * g.dp, top + 0.5f * g.dp), Size(w - g.dp, h - g.dp), r, style = Stroke(g.dp),
+    )
     // While the reversed copy is being made: the clip dims, and a bar fills along its bottom.
     if (reversing != null && !lifted) {
         clipPath(path) {
@@ -1125,10 +1309,12 @@ private fun DrawScope.drawCaptionBlock(g: Geo, cap: com.graden.editor.Caption, x
     if (x1 - x0 < 14 * g.dp) return
     drawIntoCanvas { c ->
         val nc = c.nativeCanvas
-        captionText.textSize = 11.5f * g.dp
+        // Smaller on a short lane, as clip names are.
+        val ts = 11.5f * g.dp * (0.68f + 0.32f * ((h / g.dp - 12f) / 28f).coerceIn(0f, 1f))
+        captionText.textSize = ts
         nc.save()
         nc.clipRect(x0 + 5 * g.dp, top, x1 - 4 * g.dp, top + h)
-        nc.drawText((if (cap.kind == com.graden.editor.Caption.TEXT) "T  " else "") + cap.text.replace('\n', ' '), x0 + 6 * g.dp, top + h / 2 + 4 * g.dp, captionText)
+        nc.drawText((if (cap.kind == com.graden.editor.Caption.TEXT) "T  " else "") + cap.text.replace('\n', ' '), x0 + 6 * g.dp, top + h / 2 + ts * 0.35f, captionText)
         nc.restore()
     }
 }
@@ -1138,7 +1324,7 @@ private fun DrawScope.drawCaptionBlock(g: Geo, cap: com.graden.editor.Caption, x
  * (each exactly the clip's height, no overhang) and whose top and bottom are fine lines, the handles' inner corners
  * following the clip's own rounding. A small grip bar sits in each handle; the side being pulled turns accent.
  */
-private fun DrawScope.drawSelection(g: Geo, path: Path, x0: Float, x1: Float, top: Float, h: Float, side: Int) {
+internal fun DrawScope.drawSelection(g: Geo, path: Path, x0: Float, x1: Float, top: Float, h: Float, side: Int, frameColor: Color = Color.White) {
     val hw = 13 * g.dp                      // handle width (the touch area is wider, see hitHandle)
     val line = 2 * g.dp                     // frame top and bottom
     val outerR = CornerRadius(7 * g.dp)
@@ -1155,7 +1341,7 @@ private fun DrawScope.drawSelection(g: Geo, path: Path, x0: Float, x1: Float, to
     frame(outer.translate(0f, 1.5f * g.dp).inflate(0.5f * g.dp), inner.translate(0f, 1.5f * g.dp))
     drawPath(path, Color.Black.copy(alpha = 0.28f))
     frame(outer, inner)
-    drawPath(path, Color.White)
+    drawPath(path, frameColor)
     // The handle being pulled, in accent: only its own side of the frame.
     if (side != 0) {
         val l = side < 0
@@ -1179,14 +1365,14 @@ private fun DrawScope.drawSelection(g: Geo, path: Path, x0: Float, x1: Float, to
  * makes a longer bar. Without one it is a small "+" sitting on the top of the seam; it shrinks
  * with the clips either side and is not shown at all until they are big enough to aim at.
  */
-private fun junctionBox(g: Geo, c: Clip, prev: Clip, laneTop: Float, cutX: Float, usPerPx: Double): Rect? {
+private fun junctionBox(g: Geo, c: Clip, prev: Clip, laneTop: Float, laneH: Float, cutX: Float, usPerPx: Double): Rect? {
     val blockTop = laneTop + 3 * g.dp
     val tr = c.transition
     if (tr != null) {
         val half = max(10 * g.dp, (tr.durationUs / 2 / usPerPx).toFloat())
-        return Rect(cutX - half, blockTop - 2 * g.dp, cutX + half, blockTop + 15 * g.dp)
+        return Rect(cutX - half, blockTop - 2 * g.dp, cutX + half, blockTop + min(15 * g.dp, laneH * 0.42f))
     }
-    val s = min(19 * g.dp, (min(prev.durationUs, c.durationUs) / usPerPx).toFloat() * 0.3f)
+    val s = min(min(19 * g.dp, laneH * 0.55f), (min(prev.durationUs, c.durationUs) / usPerPx).toFloat() * 0.3f)
     if (s < 9 * g.dp) return null
     return Rect(cutX - s / 2, blockTop - s * 0.3f, cutX + s / 2, blockTop + s * 0.7f)
 }
@@ -1194,14 +1380,24 @@ private fun junctionBox(g: Geo, c: Clip, prev: Clip, laneTop: Float, cutX: Float
 private fun DrawScope.drawJunction(g: Geo, paints: Paints, box: Rect, tr: Fx?) {
     val r = CornerRadius(min(5 * g.dp, box.height / 3))
     if (tr == null) {
-        // A see-through box with a plus.
-        drawRoundRect(Color(0x66101116), box.topLeft, box.size, r)
-        drawRoundRect(Color.White.copy(alpha = 0.16f), box.topLeft, box.size, r)
-        drawRoundRect(Color.White.copy(alpha = 0.55f), box.topLeft, box.size, r, style = Stroke(g.dp))
+        // A solid light-grey button with a black plus, raised like the app's other buttons: a soft shadow under it,
+        // a top-lit face, a sheen over its top half and a thin dark rim so it reads on light clips too.
+        val rr = CornerRadius(min(5.5f * g.dp, box.height / 3))
+        drawRoundRect(Color.Black.copy(alpha = 0.35f), Offset(box.left, box.top + 1.5f * g.dp), box.size, rr)
+        drawRoundRect(
+            Brush.verticalGradient(listOf(Color(0xFFF4F5F7), Color(0xFFC9CCD3)), box.top, box.bottom),
+            box.topLeft, box.size, rr,
+        )
+        drawRoundRect(
+            Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.75f), Color.Transparent), box.top, box.top + box.height * 0.55f),
+            Offset(box.left + g.dp, box.top + 0.75f * g.dp), Size(box.width - 2 * g.dp, box.height * 0.5f), rr,
+        )
+        drawRoundRect(Color.Black.copy(alpha = 0.45f), box.topLeft, box.size, rr, style = Stroke(0.8f * g.dp))
         val arm = box.width * 0.24f
         val c = box.center
-        drawLine(Color.White.copy(alpha = 0.9f), Offset(c.x - arm, c.y), Offset(c.x + arm, c.y), 1.5f * g.dp, cap = StrokeCap.Round)
-        drawLine(Color.White.copy(alpha = 0.9f), Offset(c.x, c.y - arm), Offset(c.x, c.y + arm), 1.5f * g.dp, cap = StrokeCap.Round)
+        val ink = Color(0xFF111216)
+        drawLine(ink, Offset(c.x - arm, c.y), Offset(c.x + arm, c.y), 1.8f * g.dp, cap = StrokeCap.Round)
+        drawLine(ink, Offset(c.x, c.y - arm), Offset(c.x, c.y + arm), 1.8f * g.dp, cap = StrokeCap.Round)
         return
     }
     // The transition itself: a grey bar across the cut, with two overlapping frames as its sign and its length.
@@ -1237,66 +1433,46 @@ private fun DrawScope.drawAnimMarks(g: Geo, c: Clip, x0: Float, x1: Float, top: 
 }
 
 /** Id of the clip whose cut marker is under [p] (in lane space), ignoring locked tracks. */
-private fun hitJunction(vm: EditorViewModel, g: Geo, lanes: List<Lane>, cx: Float, p: Offset): Long? {
+private fun hitJunction(vm: EditorViewModel, g: Geo, lanes: List<Lane>, cx: Float, p: Offset, tight: Boolean = false): Long? {
     val usPerPx = 1e6 / vm.pxPerSec
-    val slack = 7 * g.dp
+    val slack = (if (tight) 2 else 7) * g.dp
     for (lane in lanes) {
         if (!lane.video || lane.key in vm.lockedTracks || p.y < lane.top - slack || p.y > lane.bottom) continue
         val track = vm.tracks.firstOrNull { it.id == lane.key } ?: continue
         for (c in track.clips) {
             val prev = track.clips.firstOrNull { it.endUs == c.startUs } ?: continue
             if (vm.cutMarksHidden && c.transition == null) continue
-            val box = junctionBox(g, c, prev, lane.top, cx + ((c.startUs - vm.playheadUs) / usPerPx).toFloat(), usPerPx) ?: continue
+            val box = junctionBox(g, c, prev, lane.top, lane.height, cx + ((c.startUs - vm.playheadUs) / usPerPx).toFloat(), usPerPx) ?: continue
             if (box.inflate(slack).contains(p)) return c.id
         }
     }
     return null
 }
 
-/** Mirrored bars around [yMid], one every [step] pixels, each the loudest peak in the time it covers. */
-private fun DrawScope.drawWave(
-    peaks: ByteArray, inUs: Long, x0: Float, fromX: Float, toX: Float, yMid: Float, halfH: Float, usPerPx: Double, step: Float, color: Color, env: (Double) -> Float = { 1f },
-) {
-    if (halfH < 2f) return
-    val perUs = WaveformCache.PEAKS_PER_SEC / 1e6
-    var x = max(fromX, 0f)
-    val end = min(toX, size.width)
-    // All bars go into one array and one draw call: hundreds of separate lines every frame were the
-    // single largest cost of drawing the timeline while it scrolls.
-    val needed = (((end - x) / step).toInt() + 2) * 4
-    if (waveBuf.size < needed) waveBuf = FloatArray(needed * 2)
-    val buf = waveBuf
-    var n = 0
-    while (x < end) {
-        val us = inUs + (x - x0) * usPerPx
-        val i0 = (us * perUs).toInt()
-        if (i0 >= peaks.size) break
-        val i1 = min(peaks.size, max(i0 + 1, ((us + step * usPerPx) * perUs).toInt()))
-        val stride = max(1, (i1 - i0) / 16)
-        var m = 0
-        var i = max(0, i0)
-        while (i < i1) {
-            val v = peaks[i].toInt() and 0xFF
-            if (v > m) m = v
-            i += stride
-        }
-        val e = env(us)
-        val half = max(0.6f, halfH * (m / 255f * e).coerceAtMost(1f))
-        if (n + 4 > buf.size) break
-        buf[n] = x; buf[n + 1] = yMid - half; buf[n + 2] = x; buf[n + 3] = yMid + half
-        n += 4
-        x += step
+/**
+ * The time of the selected clip's keyframe diamond under [p] (in lane space), the nearest one if several are in
+ * reach; drawn along the bottom of the clip, see the selection frame. Null if none.
+ */
+private fun hitKey(vm: EditorViewModel, g: Geo, lanes: List<Lane>, cx: Float, p: Offset): Long? {
+    val sel = vm.selectedClipId?.let(vm::locate) ?: return null
+    if (sel.clip.keys.isEmpty() || sel.trackId in vm.lockedTracks) return null
+    val lane = lanes.firstOrNull { it.key == sel.trackId } ?: return null
+    val ky = lane.top + 3 * g.dp + (lane.height - 6 * g.dp) - 8 * g.dp
+    if (abs(p.y - ky) > 13 * g.dp) return null
+    val usPerPx = 1e6 / vm.pxPerSec
+    var best: Long? = null
+    var bestD = 12 * g.dp
+    for (kf in sel.clip.keys) {
+        val local = sel.clip.localOf(kf)
+        val kx = cx + ((sel.startUs + local - vm.playheadUs) / usPerPx).toFloat()
+        val d = abs(p.x - kx)
+        if (d <= bestD) { bestD = d; best = sel.startUs + local }
     }
-    if (n == 0) return
-    wavePaint.color = color.toArgb()
-    wavePaint.strokeWidth = step * 0.55f
-    drawIntoCanvas { it.nativeCanvas.drawLines(buf, 0, n, wavePaint) }
+    // Inside the clip, so the playhead lands on the clip and its key is the one shown as "here".
+    return best?.coerceIn(sel.startUs, sel.startUs + sel.clip.durationUs - 1)
 }
 
-private var waveBuf = FloatArray(4096)
-private val wavePaint = android.graphics.Paint().apply { style = android.graphics.Paint.Style.STROKE; strokeCap = android.graphics.Paint.Cap.BUTT }
-
-private fun rulerLabel(us: Long): String {
+internal fun rulerLabel(us: Long): String {
     val s = us / 1_000_000L
     val h = s / 3600
     val m = (s / 60) % 60
@@ -1310,6 +1486,80 @@ private fun hitClip(vm: EditorViewModel, lanes: List<Lane>, cx: Float, p: Offset
     if (lane.key in vm.lockedTracks) return null
     val us = vm.playheadUs + ((p.x - cx) / vm.pxPerSec * 1e6f).toLong()
     return vm.tracks.firstOrNull { it.id == lane.key }?.clipAt(us)?.id
+}
+
+/** The beat whose point or number on the ruler is under [p]. Null if none. */
+private fun hitBeat(vm: EditorViewModel, g: Geo, cx: Float, p: Offset): EditorViewModel.Beat? {
+    if (p.y > g.rulerH + 7 * g.dp || p.y < g.rulerH - 22 * g.dp) return null
+    val usPerPx = 1e6 / vm.pxPerSec
+    fun off(b: EditorViewModel.Beat) = abs(cx + ((b.timeUs - vm.playheadUs) / usPerPx).toFloat() + 4 * g.dp - p.x)
+    return vm.beatList.minByOrNull { off(it) }?.takeIf { off(it) < 14 * g.dp }
+}
+
+/** The flag on the ruler under [p]. Null if none. */
+private fun hitFlag(vm: EditorViewModel, g: Geo, cx: Float, p: Offset): Long? {
+    if (p.y > g.rulerH + 7 * g.dp || p.y < g.rulerH - 22 * g.dp) return null
+    val usPerPx = 1e6 / vm.pxPerSec
+    fun off(m: Long) = abs(cx + ((m - vm.playheadUs) / usPerPx).toFloat() + 3 * g.dp - p.x)
+    return vm.markers.minByOrNull { off(it) }?.takeIf { off(it) < 14 * g.dp }
+}
+
+internal val FlagBlue = Color(0xFF5B9DFF)
+
+/** A flag and its number on the ruler, and from it a thin, faint blue line down through every layer. */
+private fun DrawScope.drawFlag(g: Geo, paints: Paints, x: Float, bottom: Float, n: Int) {
+    val top = g.rulerH - 12 * g.dp
+    drawLine(FlagBlue.copy(alpha = 0.62f), Offset(x, g.rulerH), Offset(x, bottom), 0.9f * g.dp)
+    drawLine(FlagBlue, Offset(x, top), Offset(x, g.rulerH), 1.2f * g.dp)
+    val pennant = Path().apply {
+        moveTo(x, top); lineTo(x + 8 * g.dp, top); lineTo(x + 5.8f * g.dp, top + 3 * g.dp); lineTo(x + 8 * g.dp, top + 6 * g.dp); lineTo(x, top + 6 * g.dp); close()
+    }
+    drawPath(pennant, FlagBlue)
+    val p = paints.beat
+    p.textSize = 9.5f * g.dp
+    p.color = Color(0xFF8FBCFF).toArgb()
+    drawIntoCanvas { it.nativeCanvas.drawText("$n", x + 9.5f * g.dp, g.rulerH - 4.5f * g.dp, p) }
+}
+
+internal val BeatRed = Color(0xFFFF5A5F)
+
+/**
+ * Beats: for each a small red point on the ruler with a note and its number, and from it a thin, faint line down through
+ * every layer, to line any of them up with; a little clearer on the clip it was marked in. Kept quiet, so the timeline
+ * stays clean: numbers are left out where they would crowd, and lines fade as they get close together.
+ */
+private fun DrawScope.drawBeats(
+    g: Geo, paints: Paints, list: List<EditorViewModel.Beat>, moving: Long?, bottom: Float, xOf: (Long) -> Float, laneOf: (Long) -> Pair<Float, Float>?,
+) {
+    val p = paints.beat
+    p.textSize = 9.5f * g.dp
+    val dotY = g.rulerH - 3.5f * g.dp
+    drawIntoCanvas { c ->
+        var freeX = -1e9f
+        var lastN = 0
+        for (i in list.indices) {
+            val b = list[i]
+            if (b.clipId == moving) continue
+            val x = xOf(b.timeUs)
+            if (x > size.width + 40 * g.dp) break
+            if (x < -60 * g.dp) continue
+            val gap = if (i + 1 < list.size) xOf(list[i + 1].timeUs) - x else 1e9f
+            val quiet = if (b.n == lastN) 0f else (gap / (8 * g.dp)).coerceIn(0.3f, 1f)
+            if (quiet > 0f) {
+                drawLine(BeatRed.copy(alpha = 0.62f * quiet), Offset(x, dotY), Offset(x, bottom), 0.9f * g.dp)
+                drawCircle(BeatRed.copy(alpha = 0.95f), 2.8f * g.dp, Offset(x, dotY))
+            }
+            laneOf(b.clipId)?.let { (t, f) -> if (f > g.rulerH) drawLine(BeatRed.copy(alpha = 0.45f), Offset(x, max(t, g.rulerH)), Offset(x, f), 0.9f * g.dp) }
+            if (b.n == lastN) continue
+            lastN = b.n
+            val label = "\u266A" + b.n
+            val lx = x + 4.5f * g.dp
+            if (lx < freeX) continue
+            freeX = lx + p.measureText(label) + 5 * g.dp
+            p.color = Color(0xFFFF8589).toArgb()
+            c.nativeCanvas.drawText(label, lx, g.rulerH - 1.5f * g.dp, p)
+        }
+    }
 }
 
 /** -1 for the left trim handle of the selected clip, 1 for the right, 0 for neither. */

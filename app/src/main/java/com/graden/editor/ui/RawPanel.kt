@@ -127,7 +127,7 @@ internal fun RawPanel(vm: EditorViewModel) {
                     busy != null -> Text("Developing  ${(busy * 100).toInt()}%  ·  the clip plays meanwhile", color = Palette.Accent, fontSize = 12.sp, modifier = Modifier.padding(start = 4.dp))
                     pending != current -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Box(
-                            Modifier.weight(1f).height(40.dp).clip(RoundedCornerShape(12.dp)).background(Palette.Accent).clickable { tick(); vm.redevelopRaw(asset, pending) },
+                            Modifier.weight(1f).height(40.dp).raised(RoundedCornerShape(13.dp), on = true, elevation = 5.dp).clickable { tick(); vm.redevelopRaw(asset, pending) },
                             contentAlignment = Alignment.Center,
                         ) { Text("Develop again", color = Color.Black, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) }
                         Box(

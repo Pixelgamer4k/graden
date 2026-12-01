@@ -208,6 +208,13 @@ internal fun CaptionSheet(vm: EditorViewModel) {
                                 sub = if (ready) "Runs on this phone · nothing is uploaded" else null) { vm.makeCaptions(if (clipMode) target else null, lang) }
                             if (!ready) Text("Get a speech recognition model, or add one from storage, to begin.", color = CsText3, fontSize = 11.5.sp,
                                 modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 8.dp))
+                            // Subtitle files: bring one in (from another app, a translator, YouTube), or write the texts out.
+                            val openSub = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { u -> u?.let(vm::importSubtitles) }
+                            val saveSub = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/x-subrip")) { u -> u?.let(vm::exportSubtitles) }
+                            Row(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                KSecondary("Import .srt / .vtt / .ass", Modifier.weight(1f)) { openSub.launch(arrayOf("*/*")) }
+                                if (vm.hasTexts) KSecondary("Save as .srt", Modifier.weight(1f)) { saveSub.launch("${vm.meta.name.ifBlank { "Graden" }}.srt") }
+                            }
                         }
                     }
                 }

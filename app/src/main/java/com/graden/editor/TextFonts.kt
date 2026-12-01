@@ -10,9 +10,9 @@ import android.graphics.Typeface
  */
 object TextFonts {
     /** [file]: regular (or variable) file; [bold]: a separate bold file for static fonts; [variable]: has a weight axis. */
-    class Font(val id: String, val name: String, val group: String, val file: String, val bold: String? = null, val variable: Boolean = false)
+    class Font(val id: String, val name: String, val group: String, val file: String, val bold: String? = null, val variable: Boolean = false, val path: String? = null)
 
-    val ALL = listOf(
+    private val BUILT_IN = listOf(
         Font("inter", "Inter", "Sans", "Inter.ttf", variable = true),
         Font("poppins", "Poppins", "Sans", "Poppins-Regular.ttf", "Poppins-Bold.ttf"),
         Font("montserrat", "Montserrat", "Sans", "Montserrat.ttf", variable = true),
@@ -42,9 +42,38 @@ object TextFonts {
         Font("hindsiliguri", "Hind Siliguri", "বাংলা", "HindSiliguri-Regular.ttf", "HindSiliguri-Bold.ttf"),
         Font("galada", "Galada", "বাংলা", "Galada-Regular.ttf"),
     )
-    val GROUPS = ALL.map { it.group }.distinct()
-    private val byId = ALL.associateBy { it.id }
-    fun of(id: String) = byId[id] ?: ALL.first()
+    /** Where fonts the user added are kept (set once at start); each is a .ttf or .otf file there. */
+    @Volatile var userDir: java.io.File? = null
+    @Volatile private var user: List<Font> = emptyList()
+    @Volatile private var loaded = false
+
+    /** Reads the user's fonts again (after one is added or removed). */
+    fun reload() {
+        loaded = true
+        user = userDir?.listFiles { f -> f.extension.lowercase() in setOf("ttf", "otf") }?.sortedBy { it.name.lowercase() }
+            ?.map { Font("user:${it.name}", it.nameWithoutExtension.replace('_', ' ').replace('-', ' '), "Mine", it.name, path = it.path) } ?: emptyList()
+    }
+
+    val ALL: List<Font> get() { if (!loaded && userDir != null) reload(); return user + BUILT_IN }
+    val GROUPS: List<String> get() = listOf("Mine") + BUILT_IN.map { it.group }.distinct()
+    fun of(id: String) = ALL.firstOrNull { it.id == id } ?: BUILT_IN.first()
+
+    /** Copies a font file the user picked into the app and returns its id (null: not a font this phone can read). */
+    fun add(context: android.content.Context, uri: android.net.Uri): String? = runCatching {
+        val dir = userDir ?: return null
+        dir.mkdirs()
+        var name = android.provider.OpenableColumns.DISPLAY_NAME.let { col ->
+            context.contentResolver.query(uri, arrayOf(col), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+        } ?: "Font.ttf"
+        if (name.substringAfterLast('.', "").lowercase() !in setOf("ttf", "otf")) name += ".ttf"
+        name = name.replace(Regex("[^A-Za-z0-9._ -]"), "_")
+        val f = java.io.File(dir, name)
+        context.contentResolver.openInputStream(uri)!!.use { i -> f.outputStream().use { i.copyTo(it) } }
+        // A file that isn't a font is not kept.
+        if (runCatching { Typeface.createFromFile(f) }.getOrNull() == null || Typeface.createFromFile(f) == Typeface.DEFAULT) { f.delete(); return null }
+        reload()
+        "user:$name"
+    }.getOrNull()
 
     /** Set once at start (the app's assets). Without it texts use the phone's sans-serif. */
     @Volatile var assets: AssetManager? = null
@@ -60,6 +89,7 @@ object TextFonts {
         val am = assets
         val t = runCatching {
             when {
+                f.path != null -> Typeface.createFromFile(f.path)
                 am == null -> Typeface.create("sans-serif", Typeface.NORMAL)
                 f.variable -> Typeface.Builder(am, "fonts/${f.file}").setFontVariationSettings("'wght' $w").build()
                 w >= 600 && f.bold != null -> Typeface.createFromAsset(am, "fonts/${f.bold}")

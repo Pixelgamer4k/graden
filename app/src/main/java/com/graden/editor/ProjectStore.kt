@@ -13,6 +13,8 @@ data class UiState(
     val muted: Set<Int> = emptySet(),
     val hidden: Set<Int> = emptySet(),
     val locked: Set<Int> = emptySet(),
+    /** Timeline markers, in µs. */
+    val markers: List<Long> = emptyList(),
 )
 
 /**
@@ -49,6 +51,7 @@ class ProjectStore(private val dir: File) {
         root.put(
             "ui", JSONObject().put("playheadUs", ui.playheadUs).put("pxPerSec", ui.pxPerSec.toDouble()).put("laneScale", ui.laneScale.toDouble())
                 .put("snap", ui.snap).put("muted", ids(ui.muted)).put("hidden", ids(ui.hidden)).put("locked", ids(ui.locked))
+                .put("markers", JSONArray().apply { ui.markers.forEach { put(it) } })
         )
         val tmp = File(file.path + ".tmp")
         tmp.writeText(root.toString())
@@ -74,6 +77,11 @@ class ProjectStore(private val dir: File) {
                 .putOpt("stab", c.stab?.toJson())
                 .putOpt("cap", c.caption?.let(::captionJson))
                 .putOpt("cine", c.cinema?.toJson())
+                .apply { if (c.opacity != 1f) put("op", c.opacity.toDouble()) }
+                .putOpt("keys", keysJson(c.keys))
+                .putOpt("ramp", if (c.ramp.isEmpty()) null else JSONArray().apply { c.ramp.forEach { put(it.toDouble()) } })
+                .apply { if (c.blend != Blend.NORMAL) put("bl", c.blend) }
+                .putOpt("bt", if (c.beats.isEmpty()) null else JSONArray().apply { c.beats.forEach { put(it) } })
                 .putOpt("snd", if (c.snd.isDefault) null else JSONObject().put("v", c.snd.volume.toDouble()).put("m", c.snd.muted)
                     .put("n", c.snd.normalize).put("fi", c.snd.fadeInUs).put("fo", c.snd.fadeOutUs).put("p", c.snd.pan.toDouble())
                     .put("b", c.snd.bass.toDouble()).put("mi", c.snd.mid.toDouble()).put("t", c.snd.treble.toDouble()).put("pi", c.snd.pitch.toDouble())
@@ -102,6 +110,10 @@ class ProjectStore(private val dir: File) {
                 Stab.fromJson(o.optJSONObject("stab")),
                 o.optJSONObject("cap")?.let(::readCaption),
                 Cinema.fromJson(o.optJSONObject("cine")),
+                o.optDouble("op", 1.0).toFloat(), keysFrom(o.optJSONArray("keys")),
+                o.optJSONArray("ramp")?.let { a -> Ramp.read((0 until a.length()).map { a.getDouble(it).toFloat() }) } ?: emptyList(),
+                o.optInt("bl", Blend.NORMAL).let { if (it in 0 until Blend.COUNT) it else Blend.NORMAL },
+                o.optJSONArray("bt")?.let { a -> (0 until a.length()).map { a.getLong(it) }.sorted() } ?: emptyList(),
             )
         }
 
@@ -207,6 +219,7 @@ class ProjectStore(private val dir: File) {
             val ui = if (u == null) UiState() else UiState(
                 u.optLong("playheadUs"), u.optDouble("pxPerSec", 0.0).toFloat(), u.optDouble("laneScale", 1.0).toFloat(),
                 u.optBoolean("snap", true), ids("muted"), ids("hidden"), ids("locked"),
+                u.optJSONArray("markers")?.let { a -> (0 until a.length()).map { a.getLong(it) }.sorted() } ?: emptyList(),
             )
             val meta = ProjectMeta.fromJson(root.optJSONObject("meta"), ProjectMeta.defaultName(from.lastModified()), from.lastModified())
             Loaded(assets, ordered, ui, meta)

@@ -18,9 +18,9 @@ Get help, share your edits, report bugs and talk with the developer.
 
 <a href="https://buymeacoffee.com/pixelgamer4k"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" height="60"></a>
 
-<img src="docs/screenshots/devices.jpg" alt="Graden on a phone, a tablet and an open foldable" width="100%">
+<img src="docs/screenshots/banner06.png" alt="Graden 0.6: projects, keyframes, speed curves and trimming" width="100%">
 
-<img src="docs/screenshots/banner.png" alt="Graden: timeline, colour page and export" width="100%">
+<img src="docs/screenshots/devices.jpg" alt="Graden on a phone, a tablet and an open foldable" width="100%">
 
 </div>
 
@@ -29,6 +29,17 @@ Get help, share your edits, report bugs and talk with the developer.
 > next: please [report bugs and ideas](https://github.com/Pixelgamer4k/graden/issues/new/choose).
 
 ## Highlights
+
+**New in 0.6: keyframes and quality of life**
+- **Keyframes** for position, size, rotation and opacity, with about 19 motion curves and editable points. They stay on
+  the same picture frame when you trim, split or change the speed
+- **Speed curves**: 11 presets or your own points, on new Trim and Speed pages with a frame-accurate timeline
+- **17 blend modes** with opacity for every layer, the same in preview and export
+- **Copy and paste grades**, all of it or just the parts you choose, and save them as your own looks
+- **Mark beats** by ear at half speed, and **flags** on the ruler; the magnet catches both
+- **Custom fonts** (`.ttf`, `.otf`), and **subtitle files**: import `.srt`, `.vtt` and `.ass`, save `.srt`
+- **Freeze frame**, TikTok, Instagram and YouTube Shorts export presets, and a choice of export folder
+- A new dashboard, new sound graphs, and layouts for phones, tablets and foldables, upright or sideways
 
 **New in 0.4: Cinema DOF**
 - **Real lens blur after shooting**, with the subject found and separated automatically, including fine edges such as hair
@@ -114,6 +125,14 @@ Get help, share your edits, report bugs and talk with the developer.
 
 ## Screenshots
 
+| Projects | Keyframes | Motion curves |
+|:-:|:-:|:-:|
+| <img src="docs/screenshots/dashboard.png" width="240"> | <img src="docs/screenshots/keyframes.png" width="240"> | <img src="docs/screenshots/keyframe-curves.png" width="240"> |
+
+| Trim | Speed curves | Beats and flags |
+|:-:|:-:|:-:|
+| <img src="docs/screenshots/trim.png" width="240"> | <img src="docs/screenshots/speed-curve.png" width="240"> | <img src="docs/screenshots/beats.png" width="240"> |
+
 | Cinema DOF | Depth map | What's in focus | Lens |
 |:-:|:-:|:-:|:-:|
 | <img src="docs/screenshots/cinema-focus.png" width="200"> | <img src="docs/screenshots/cinema-depth.png" width="200"> | <img src="docs/screenshots/cinema-zone.png" width="200"> | <img src="docs/screenshots/cinema-lens.png" width="200"> |
@@ -134,7 +153,7 @@ hardware encoder. The results and the fixes they led to are in [docs/TESTING.md]
 
 ## Install
 
-1. Download **`Graden-0.5.0-beta.apk`** from the [latest release](https://github.com/Pixelgamer4k/graden/releases).
+1. Download **`Graden-0.6.0-beta.apk`** from the [latest release](https://github.com/Pixelgamer4k/graden/releases).
 2. Open it on your phone and allow installing from this source when Android asks.
 
 Needs **Android 10 or newer**. A recent phone with a capable chip gives the best experience with 4K footage.
@@ -151,7 +170,7 @@ This beta exists to collect feedback, so every report helps:
 - 💡 **Ideas**: [suggest a feature](https://github.com/Pixelgamer4k/graden/issues/new?template=feature_request.yml)
 - 💬 **Questions and general thoughts**: [Discussions](https://github.com/Pixelgamer4k/graden/discussions)
 
-## Known limitations in 0.4
+## Known limitations in 0.6
 
 - Cinema DOF's NPU route supports Snapdragon 8 Gen 1 and newer plus several 7-series chips, and has been tested on one
   Snapdragon phone so far. Please report how it runs on yours. MediaTek and Exynos phones use the CPU for now, which is
@@ -162,10 +181,12 @@ This beta exists to collect feedback, so every report helps:
 - 10-bit and HDR export depend on the phone's encoder; where it cannot, the export screen says so
 - The colour wheels follow Resolve's manual but are not yet measured against Resolve the way the colour space
   transform is
-- 0.5.0 is signed with the same key as earlier betas, so it installs over them and keeps your projects
+- 0.6.0 is signed with the same key as earlier betas, so it installs over them and keeps your projects
 - Captions need a 64-bit ARM phone; speaker and music detection need one from about 2019 on (ARMv8.2)
 - GIFs are shown as still pictures for now
-- Captions are drawn into the video; exporting them as a separate subtitle file is planned
+- Video effects and chroma key are not available yet; they are being rebuilt
+- Keyframes cover position, size, rotation and opacity for now; colour and sound keyframes are planned
+- Beats are marked by hand; finding them automatically is planned
 - Software encoders (x264 / x265) are built in but switched off in this beta (see below)
 - Projects and media are stored inside the app; uninstalling removes them
 
@@ -212,7 +233,8 @@ Cinema DOF is built on DepthStudio (GPL-3.0), with [Robust Video Matting](https:
 (Apache-2.0). On Snapdragon phones it also downloads Qualcomm's AI Runtime, which is Qualcomm's own software under its
 own licence and isn't part of this repository or the app. Licences are in `app/src/main/assets/cinema/licenses`.
 
-Footage in the editor and colour screenshots is from [Pexels](https://www.pexels.com/), used under the Pexels license.
+Footage in the Editor and Colour screenshots is from [Pexels](https://www.pexels.com/), used under the Pexels license. The clips in
+the 0.6 pictures belong to their creators and are shown only to demonstrate the app.
 
 ## License
 

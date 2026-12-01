@@ -57,6 +57,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
@@ -105,65 +117,105 @@ private val AllSpaces = SpaceGroups.flatMap { it.second }
 private val WorkingSpaces = com.graden.editor.ColorSpaces.working.map { it.name }
 private val MasterNits = listOf(400, 600, 1000, 2000, 4000)
 
-/**
- * The first screen: projects, newest first, and a large button to start a new one. Tap a project to open it; hold it
- * for what can be done with it (rename, duplicate, delete…).
- */
-@OptIn(ExperimentalFoundationApi::class)
+/** Inter at any weight, from the app's own fonts: the dashboard's and the project pages' typeface. */
+private val Inter: FontFamily by lazy {
+    runCatching {
+        FontFamily(listOf(400, 500, 600, 700, 800).map { w -> androidx.compose.ui.text.font.Font(
+            "fonts/Inter.ttf", com.graden.editor.TextFonts.assets!!, FontWeight(w),
+            variationSettings = androidx.compose.ui.text.font.FontVariation.Settings(androidx.compose.ui.text.font.FontVariation.weight(w)),
+        ) })
+    }.getOrDefault(FontFamily.Default)
+}
+/** Figures all of one width, so numbers line up without looking typed. */
+private const val Figures = "tnum"
+
+/** Sets [content] in the dashboard's typeface. */
 @Composable
-fun Dashboard(vm: EditorViewModel) {
+internal fun InInter(content: @Composable () -> Unit) =
+    androidx.compose.runtime.CompositionLocalProvider(androidx.compose.material3.LocalTextStyle provides TextStyle(fontFamily = Inter, letterSpacing = (-0.1).sp), content = content)
+
+/**
+ * The first screen: start a project, go on with the last one, and all of them below. Tap a project to open it; its dots
+ * (or a hold) give what can be done with it. The layout follows the window: one column on a phone held upright; the large
+ * card beside the two actions on an open foldable or upright tablet; a fixed side with the actions, the projects beside
+ * it, on anything wide (a phone on its side, a tablet in landscape).
+ */
+@Composable
+fun Dashboard(vm: EditorViewModel) = InInter {
     var creating by remember { mutableStateOf(false) }
     var acting by remember { mutableStateOf<ProjectSummary?>(null) }
     androidx.compose.runtime.LaunchedEffect(vm.askNewProject) { if (vm.askNewProject) { creating = true; vm.askNewProject = false } }
+    val importer = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { u ->
+        u?.let { vm.importProjectBundle(it) }
+    }
+    val onNew = { creating = true }
+    val onImport = { importer.launch(arrayOf("*/*")) }
     Box(Modifier.fillMaxSize().background(Palette.Bg)) {
-        // A faint warm glow behind the top of the page.
-        Box(Modifier.fillMaxWidth().height(320.dp).background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color(0x1FF0872B), Color.Transparent))))
-        // Two cards across on a phone; more on a tablet or open foldable, each card about phone-card sized.
-        LazyVerticalGrid(
-            GridCells.Adaptive(170.dp), Modifier.fillMaxSize().systemBarsPadding().wrapContentWidth().widthIn(max = 980.dp),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 28.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                Column {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            Modifier.size(38.dp).shadow(8.dp, RoundedCornerShape(11.dp), ambientColor = Kit.Accent, spotColor = Kit.Accent)
-                                .clip(RoundedCornerShape(11.dp)).background(Kit.Primary).border(1.dp, Kit.PrimaryRim, RoundedCornerShape(11.dp)),
-                            contentAlignment = Alignment.Center,
-                        ) { Icon(Lucide.Film, null, tint = Kit.Ink, modifier = Modifier.size(20.dp)) }
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text("Graden", color = Palette.Text, fontSize = 24.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.4).sp)
-                            val n = vm.projectList.size
-                            Text(if (n == 0) "Your projects" else "$n project${if (n == 1) "" else "s"}", color = Palette.TextDim, fontSize = 13.sp)
-                        }
+        // A soft warm light from the top left, as on a lit desk.
+        Box(Modifier.fillMaxWidth().height(420.dp).background(Brush.radialGradient(listOf(Color(0x30F0872B), Color(0x0FF0872B), Color.Transparent), androidx.compose.ui.geometry.Offset(160f, -80f), 1100f)))
+        // Clear of the bars, the cut-out and the rounded corners; held upright, the page scrolls on under the status bar.
+        val bars = WindowInsets.systemBars.union(WindowInsets.displayCutout).asPaddingValues()
+        val dir = androidx.compose.ui.platform.LocalLayoutDirection.current
+        androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize().padding(start = bars.calculateStartPadding(dir), end = bars.calculateEndPadding(dir))) {
+            val w = maxWidth
+            val h = maxHeight - bars.calculateTopPadding() - bars.calculateBottomPadding()
+            val side = w >= 840.dp || (w > h && w >= 520.dp && h < 480.dp)
+            val list = vm.projectList
+            val last = list.firstOrNull()
+            // The large card, where there is height for it.
+            val hero = last != null && h >= 480.dp && w >= 280.dp
+            val rest = if (hero) list.drop(1) else list
+            if (side) {
+                val railW = (w * 0.3f).coerceIn(230.dp, 340.dp)
+                val short = h < 480.dp
+                val edge = if (short) 8.dp else 16.dp
+                Row(Modifier.fillMaxSize().padding(top = bars.calculateTopPadding()).padding(horizontal = if (short) 12.dp else 20.dp), horizontalArrangement = Arrangement.spacedBy(if (short) 12.dp else 18.dp)) {
+                    Column(
+                        Modifier.padding(top = edge, bottom = edge + bars.calculateBottomPadding()).width(railW).fillMaxHeight().panel(RoundedCornerShape(24.dp)).verticalScroll(rememberScrollState()).padding(if (short) 12.dp else 18.dp),
+                        verticalArrangement = Arrangement.spacedBy(if (short) 10.dp else 14.dp),
+                    ) {
+                        Brand(list.size, Modifier.padding(bottom = if (short) 0.dp else 6.dp))
+                        NewProjectCard(Modifier.fillMaxWidth().height(if (short) 84.dp else 132.dp), stacked = !short, onNew)
+                        ImportProjectCard(Modifier.fillMaxWidth().height(if (short) 58.dp else 68.dp), stacked = false, onImport)
+                        if (list.isNotEmpty()) Totals(list)
                     }
-                    Spacer(Modifier.height(20.dp))
-                    val importer = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { u ->
-                        u?.let { vm.importProjectBundle(it) }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Box(Modifier.weight(1f)) { NewProjectCard { creating = true } }
-                        ImportProjectCard { importer.launch(arrayOf("*/*")) }
-                    }
-                    Spacer(Modifier.height(24.dp))
-                    if (vm.projectList.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Recent", color = Palette.Text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                        Text("Hold a project for more", color = Kit.Faint, fontSize = 12.sp)
-                    } else Column(Modifier.fillMaxWidth().padding(top = 30.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Box(Modifier.size(64.dp).clip(CircleShape).background(Kit.GroupFill).border(1.dp, Kit.Rim, CircleShape), contentAlignment = Alignment.Center) {
-                            Icon(Lucide.Film, null, tint = Kit.Dim, modifier = Modifier.size(26.dp))
-                        }
-                        Text("No projects yet", color = Kit.Text, fontSize = 15.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 14.dp))
-                        Text("Start one above: your edits will appear here", color = Kit.Dim, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp))
-                    }
+                    ProjectGrid(
+                        vm, rest, if (short) 150.dp else 210.dp, Modifier.weight(1f).fillMaxHeight(), PaddingValues(top = edge, bottom = edge + 12.dp + bars.calculateBottomPadding()),
+                        onHold = { acting = it }, empty = last == null,
+                        top = if (!hero) null else { { HeroCard(vm, last!!, Modifier.fillMaxWidth().height((h * 0.44f).coerceIn(230.dp, 420.dp)), { vm.openProject(last.id) }, { acting = last }) } },
+                        title = if (rest.isEmpty()) null else if (hero) "All projects" else "Projects",
+                    )
                 }
-            }
-            items(vm.projectList, key = { it.id }) { p ->
-                ProjectCard(vm, p, onOpen = { vm.openProject(p.id) }, onHold = { acting = p })
+            } else {
+                val mid = w >= 600.dp
+                ProjectGrid(
+                    vm, rest, if (mid) 200.dp else if (w < 360.dp) 132.dp else 158.dp, Modifier.align(Alignment.TopCenter).widthIn(max = 980.dp).fillMaxSize(),
+                    PaddingValues(start = if (mid) 22.dp else 16.dp, end = if (mid) 22.dp else 16.dp, top = 12.dp + bars.calculateTopPadding(), bottom = 28.dp + bars.calculateBottomPadding()),
+                    onHold = { acting = it }, empty = last == null,
+                    top = {
+                        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                            Brand(list.size, Modifier.padding(start = 2.dp, top = 2.dp, bottom = 4.dp))
+                            if (mid && hero) Row(Modifier.height(270.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                                HeroCard(vm, last!!, Modifier.weight(1.75f).fillMaxHeight(), { vm.openProject(last.id) }, { acting = last })
+                                Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                                    NewProjectCard(Modifier.fillMaxWidth().weight(1.35f), stacked = true, onNew)
+                                    ImportProjectCard(Modifier.fillMaxWidth().weight(1f), stacked = true, onImport)
+                                }
+                            } else {
+                                Row(Modifier.height(if (w < 300.dp) 64.dp else 78.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    NewProjectCard(Modifier.weight(1f).fillMaxHeight(), stacked = false, onNew)
+                                    if (w >= 280.dp) ImportProjectCard(Modifier.width(if (w < 340.dp) 84.dp else 100.dp).fillMaxHeight(), stacked = true, onImport)
+                                }
+                                if (hero) HeroCard(vm, last!!, Modifier.fillMaxWidth().aspectRatio(1.62f), { vm.openProject(last.id) }, { acting = last })
+                            }
+                        }
+                    },
+                    title = if (rest.isEmpty()) null else if (hero) "All projects" else "Projects",
+                )
             }
         }
+        // What scrolls up under the status bar fades into the dark, so the clock stays readable.
+        Box(Modifier.fillMaxWidth().height(bars.calculateTopPadding() + 6.dp).background(Brush.verticalGradient(0f to Palette.Bg.copy(alpha = 0.92f), 0.7f to Palette.Bg.copy(alpha = 0.6f), 1f to Color.Transparent)))
         ProjectSheet(creating, null, onClose = { creating = false }, onDone = {
             creating = false
             vm.createProject(it)
@@ -173,20 +225,210 @@ fun Dashboard(vm: EditorViewModel) {
     }
 }
 
-/** Beside "New project": open a .graden file someone exported. */
+/** The app's mark and name, and how many projects there are. */
 @Composable
-private fun ImportProjectCard(onClick: () -> Unit) {
-    val shape = RoundedCornerShape(22.dp)
-    Column(
-        Modifier.width(104.dp).height(118.dp).shadow(10.dp, shape, ambientColor = Color.Black, spotColor = Color.Black).clip(shape)
-            .background(Kit.RaisedFill).border(1.dp, Kit.Rim, shape).clickable(onClick = onClick).padding(10.dp),
-        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
-    ) {
-        Box(Modifier.size(42.dp).clip(CircleShape).background(Kit.AccentSoft).border(1.dp, Kit.Accent.copy(alpha = 0.5f), CircleShape), contentAlignment = Alignment.Center) {
-            Icon(Lucide.Download, null, tint = Kit.Accent, modifier = Modifier.size(20.dp))
+private fun Brand(n: Int, modifier: Modifier = Modifier) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        Logo(42.dp, glow = true)
+        Spacer(Modifier.width(13.dp))
+        Column {
+            Text("Graden", color = Kit.Text, fontSize = 25.sp, lineHeight = 28.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = (-0.9).sp, maxLines = 1)
+            Text(if (n == 0) "Ready when you are" else if (n == 1) "1 project" else "$n projects", color = Kit.Dim, fontSize = 13.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1)
         }
-        Text("Import", color = Kit.Text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 8.dp))
-        Text("project", color = Kit.Dim, fontSize = 12.sp)
+    }
+}
+
+/** How much there is, on the wide layout's side. */
+@Composable
+private fun Totals(list: List<ProjectSummary>) {
+    Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        for ((v, l) in listOf(clipLength(list.sumOf { it.durationUs }) to "Edited", "${list.sumOf { it.clips }}" to "Clips")) Column(
+            Modifier.weight(1f).clip(RoundedCornerShape(16.dp)).background(Color(0x0FFFFFFF)).border(1.dp, Kit.Hair, RoundedCornerShape(16.dp)).padding(horizontal = 14.dp, vertical = 11.dp),
+        ) {
+            Text(v, color = Kit.Text, fontSize = 18.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.4).sp, maxLines = 1, style = androidx.compose.material3.LocalTextStyle.current.copy(fontFeatureSettings = Figures))
+            Text(l, color = Kit.Dim, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+        }
+    }
+}
+
+/** The page's scrolling part: what is on top, a title, and the projects as cards. */
+@Composable
+private fun ProjectGrid(
+    vm: EditorViewModel, list: List<ProjectSummary>, card: androidx.compose.ui.unit.Dp, modifier: Modifier, padding: PaddingValues,
+    onHold: (ProjectSummary) -> Unit, empty: Boolean, top: (@Composable () -> Unit)?, title: String?,
+) {
+    LazyVerticalGrid(
+        GridCells.Adaptive(card), modifier, contentPadding = padding,
+        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (top != null) item(span = { GridItemSpan(maxLineSpan) }, key = "top") { top() }
+        if (empty) item(span = { GridItemSpan(maxLineSpan) }, key = "empty") {
+            Column(Modifier.fillMaxWidth().padding(top = 14.dp).panel(RoundedCornerShape(24.dp)).padding(horizontal = 20.dp, vertical = 40.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Logo(70.dp, glow = true)
+                Text("No projects yet", color = Kit.Text, fontSize = 17.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp, modifier = Modifier.padding(top = 16.dp))
+                Text("Start one and it will appear here", color = Kit.Dim, fontSize = 13.5.sp, modifier = Modifier.padding(top = 4.dp))
+            }
+        }
+        if (title != null) item(span = { GridItemSpan(maxLineSpan) }, key = "title") {
+            Row(Modifier.padding(start = 4.dp, top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(title, color = Kit.Text, fontSize = 17.5.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.4).sp)
+                Text("${list.size}", color = Kit.Dim, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(start = 9.dp).clip(CircleShape).background(Color(0x14FFFFFF)).padding(horizontal = 8.dp, vertical = 2.dp))
+            }
+        }
+        items(list, key = { it.id }) { p -> ProjectCard(vm, p, onOpen = { vm.openProject(p.id) }, onHold = { onHold(p) }) }
+    }
+}
+
+/** A card that gives a little under the finger; held, it gives a tick and [onHold]. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun Modifier.press(shape: RoundedCornerShape, onHold: (() -> Unit)? = null, onClick: () -> Unit): Modifier {
+    val source = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    val down by source.collectIsPressedAsState()
+    val k by androidx.compose.animation.core.animateFloatAsState(if (down) 0.97f else 1f, androidx.compose.animation.core.spring(0.6f, 700f), label = "press")
+    val view = androidx.compose.ui.platform.LocalView.current
+    return this.graphicsLayer { scaleX = k; scaleY = k }.clip(shape)
+        .combinedClickable(source, androidx.compose.foundation.LocalIndication.current, onLongClick = onHold?.let { f -> { view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS); f() } }, onClick = onClick)
+}
+
+/** Start a project: the page's one orange key. [stacked]: the icon over the words, where the card is tall. */
+@Composable
+private fun NewProjectCard(modifier: Modifier, stacked: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(22.dp)
+    Box(
+        modifier.shadow(16.dp, shape, ambientColor = Kit.Accent, spotColor = Kit.Accent).press(shape, onClick = onClick)
+            .background(Kit.Primary).border(1.dp, Kit.PrimaryRim, shape)
+            .drawWithContent {
+                drawContent()
+                drawRect(Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.22f), Color.Transparent), 0f, size.height * 0.55f), size = size.copy(height = size.height * 0.55f))
+            },
+    ) {
+        val plus: @Composable () -> Unit = {
+            Box(Modifier.size(44.dp).clip(RoundedCornerShape(14.dp)).background(Color(0x2615161C)).border(1.dp, Color(0x2BFFFFFF), RoundedCornerShape(14.dp)), contentAlignment = Alignment.Center) {
+                Icon(Lucide.Plus, null, tint = Kit.Ink, modifier = Modifier.size(23.dp))
+            }
+        }
+        val words: @Composable () -> Unit = {
+            Column {
+                Text("New project", color = Kit.Ink, fontSize = 18.sp, lineHeight = 22.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = (-0.5).sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("Any shape or size", color = Kit.Ink.copy(alpha = 0.72f), fontSize = 12.sp, lineHeight = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        if (stacked) Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.SpaceBetween) { plus(); words() }
+        else Row(Modifier.fillMaxSize().padding(horizontal = 15.dp), verticalAlignment = Alignment.CenterVertically) { plus(); Spacer(Modifier.width(13.dp)); words() }
+    }
+}
+
+/** Open a .graden file someone exported. */
+@Composable
+private fun ImportProjectCard(modifier: Modifier, stacked: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(22.dp)
+    Box(modifier.shadow(6.dp, shape, ambientColor = Color.Black, spotColor = Color.Black).press(shape, onClick = onClick).background(Kit.RaisedFill).border(1.dp, Kit.Rim, shape)) {
+        if (stacked) Column(Modifier.fillMaxSize().padding(horizontal = 6.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+            Icon(Lucide.Download, null, tint = Kit.Accent, modifier = Modifier.size(22.dp))
+            Text("Import", color = Kit.Text, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.padding(top = 6.dp))
+        } else Row(Modifier.fillMaxSize().padding(horizontal = 15.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Lucide.Download, null, tint = Kit.Accent, modifier = Modifier.padding(horizontal = 10.dp).size(22.dp))
+            Spacer(Modifier.width(14.dp))
+            Column {
+                Text("Import project", color = Kit.Text, fontSize = 14.5.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("From a .graden file", color = Kit.Dim, fontSize = 12.sp, lineHeight = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+/** The project worked on last, large: its picture, its name, and a key to go on with it. */
+@Composable
+private fun HeroCard(vm: EditorViewModel, p: ProjectSummary, modifier: Modifier, onOpen: () -> Unit, onMore: () -> Unit) {
+    val shape = RoundedCornerShape(24.dp)
+    androidx.compose.foundation.layout.BoxWithConstraints(modifier.shadow(12.dp, shape, ambientColor = Color.Black, spotColor = Color.Black).press(shape, onHold = onMore, onClick = onOpen).background(Color(0xFF0B0C10))) {
+        Cover(vm, p, Modifier.fillMaxSize(), 1080)
+        // Dark towards the foot, so the words read on any picture.
+        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0f to Color(0x4D000000), 0.28f to Color.Transparent, 0.5f to Color(0x33000000), 1f to Color(0xE6000000))))
+        Box(Modifier.fillMaxSize().border(1.dp, Brush.verticalGradient(listOf(Color(0x40FFFFFF), Color(0x0FFFFFFF))), shape))
+        Text(
+            "Last edited ${ago(p.modified)}", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+            modifier = Modifier.align(Alignment.TopStart).padding(13.dp).glass(CircleShape).padding(horizontal = 11.dp, vertical = 5.dp),
+        )
+        More(Modifier.align(Alignment.TopEnd).padding(10.dp), onMore)
+        Row(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(start = 17.dp, end = 14.dp, bottom = 14.dp), verticalAlignment = Alignment.Bottom) {
+            Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                Text(p.meta.name, color = Color.White, fontSize = 19.sp, lineHeight = 23.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.5).sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(facts(p, full = true, wide = this@BoxWithConstraints.maxWidth >= 330.dp), color = Color(0xCCFFFFFF), fontSize = 12.5.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = androidx.compose.material3.LocalTextStyle.current.copy(fontFeatureSettings = Figures), modifier = Modifier.padding(top = 2.dp))
+            }
+            Row(Modifier.height(42.dp).raised(RoundedCornerShape(14.dp), on = true, elevation = 8.dp).clickable(onClick = onOpen).padding(start = 13.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Lucide.Play, null, tint = Kit.Ink, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(7.dp))
+                Text("Continue", color = Kit.Ink, fontSize = 14.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.2).sp, maxLines = 1, softWrap = false)
+            }
+        }
+    }
+}
+
+/** A dark pane of glass over a picture. */
+private fun Modifier.glass(shape: androidx.compose.ui.graphics.Shape): Modifier = this.clip(shape).background(Color(0x99101116)).border(1.dp, Color(0x26FFFFFF), shape)
+
+/** What can be done with a project. */
+@Composable
+private fun More(modifier: Modifier, onClick: () -> Unit) {
+    Box(modifier.size(34.dp).glass(RoundedCornerShape(11.dp)).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
+        Icon(Lucide.MoreVertical, "More", tint = Color.White, modifier = Modifier.size(17.dp))
+    }
+}
+
+private fun facts(p: ProjectSummary, full: Boolean, wide: Boolean = true): String {
+    val clips = "${p.clips} clip${if (p.clips == 1) "" else "s"}"
+    return if (full) "${clipLength(p.durationUs)}  ·  ${p.meta.width}×${p.meta.height}${if (wide) "  ·  ${p.meta.fpsLabel} fps" else ""}" else "${ago(p.modified)}  ·  $clips"
+}
+
+@Composable
+private fun ProjectCard(vm: EditorViewModel, p: ProjectSummary, onOpen: () -> Unit, onHold: () -> Unit) {
+    val shape = RoundedCornerShape(20.dp)
+    Column(Modifier.shadow(7.dp, shape, ambientColor = Color.Black, spotColor = Color.Black).press(shape, onHold = onHold, onClick = onOpen)
+        .background(Brush.verticalGradient(listOf(Color(0xFF1E1F26), Color(0xFF16171C)))).border(1.dp, Kit.Rim, shape)) {
+        Box(Modifier.fillMaxWidth().aspectRatio(1.6f).padding(5.dp).clip(RoundedCornerShape(16.dp)).background(Color(0xFF07080A))) {
+            Cover(vm, p, Modifier.fillMaxSize(), 480)
+            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0f to Color(0x26000000), 0.4f to Color.Transparent, 1f to Color(0x59000000))))
+            val small = androidx.compose.material3.LocalTextStyle.current.copy(fontFeatureSettings = Figures)
+            Text(p.meta.ratioLabel, color = Color.White, fontSize = 10.5.sp, lineHeight = 13.sp, fontWeight = FontWeight.SemiBold, style = small, maxLines = 1,
+                modifier = Modifier.align(Alignment.TopStart).padding(7.dp).glass(RoundedCornerShape(7.dp)).padding(horizontal = 7.dp, vertical = 2.dp))
+            Text(clipLength(p.durationUs), color = Color.White, fontSize = 10.5.sp, lineHeight = 13.sp, fontWeight = FontWeight.SemiBold, style = small, maxLines = 1,
+                modifier = Modifier.align(Alignment.BottomEnd).padding(7.dp).glass(RoundedCornerShape(7.dp)).padding(horizontal = 7.dp, vertical = 2.dp))
+        }
+        Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 3.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(p.meta.name, color = Kit.Text, fontSize = 13.5.sp, lineHeight = 17.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.2).sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(facts(p, full = false), color = Kit.Dim, fontSize = 11.5.sp, lineHeight = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Box(Modifier.size(32.dp).clip(CircleShape).clickable(onClick = onHold), contentAlignment = Alignment.Center) { Icon(Lucide.MoreVertical, "More", tint = Kit.Dim, modifier = Modifier.size(16.dp)) }
+        }
+    }
+}
+
+/**
+ * The project's picture filling a card: whole, in its own shape, over a soft copy of itself when the card's shape is
+ * different (a tall project on a wide card).
+ */
+@Composable
+private fun Cover(vm: EditorViewModel, p: ProjectSummary, modifier: Modifier, side: Int) {
+    val img = rememberCover(vm, p.cover, side)
+    androidx.compose.foundation.layout.BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
+        if (img == null) {
+            Box(Modifier.fillMaxSize().background(Brush.linearGradient(listOf(Color(0xFF2A2016), Color(0xFF15161C)))), contentAlignment = Alignment.Center) {
+                Logo((this@BoxWithConstraints.maxHeight * 0.34f).coerceIn(26.dp, 70.dp), Modifier.graphicsLayer { alpha = 0.85f })
+            }
+            return@BoxWithConstraints
+        }
+        val card = maxWidth / maxHeight
+        val own = p.meta.aspect.coerceIn(0.3f, 3.5f)
+        if (own > card * 0.62f) Image(img, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        else {
+            Image(img, null, Modifier.fillMaxSize().blur(22.dp).graphicsLayer { alpha = 0.55f }, contentScale = ContentScale.Crop)
+            Image(img, null, Modifier.fillMaxHeight().aspectRatio(own, matchHeightConstraintsFirst = true).clip(RoundedCornerShape(6.dp)), contentScale = ContentScale.Crop)
+        }
     }
 }
 
@@ -217,64 +459,8 @@ fun BundleStatus(vm: EditorViewModel, modifier: Modifier) {
         androidx.compose.material3.CircularProgressIndicator(progress = { p.coerceIn(0.02f, 1f) }, modifier = Modifier.size(22.dp), color = Kit.Accent, strokeWidth = 2.5.dp)
         Spacer(Modifier.width(12.dp))
         Text("Packing the project with its media…", color = Kit.Text, fontSize = 14.sp, modifier = Modifier.weight(1f))
-        Text("${(p * 100).toInt()}%", color = Kit.Dim, fontSize = 13.sp, fontFamily = FontFamily.Monospace)
+        Text("${(p * 100).toInt()}%", color = Kit.Dim, fontSize = 13.sp)
     } }
-}
-
-/** The way in: wide and warm, with the shapes a project can take drawn into it. */
-@Composable
-private fun NewProjectCard(onClick: () -> Unit) {
-    val shape = RoundedCornerShape(22.dp)
-    Box(
-        Modifier.fillMaxWidth().height(118.dp).shadow(18.dp, shape, ambientColor = Kit.Accent, spotColor = Kit.Accent)
-            .clip(shape).background(Kit.Primary).border(1.dp, Kit.PrimaryRim, shape).clickable(onClick = onClick),
-    ) {
-        // Light across the top, like a lit edge.
-        Box(Modifier.fillMaxWidth().fillMaxHeight(0.5f).background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color(0x33FFFFFF), Color.Transparent))))
-        Row(Modifier.fillMaxSize().padding(start = 20.dp, end = 18.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                Modifier.size(52.dp).clip(CircleShape).background(Color(0x2E000000)).border(1.dp, Color(0x40FFFFFF), CircleShape),
-                contentAlignment = Alignment.Center,
-            ) { Icon(Lucide.Plus, null, tint = Color.White, modifier = Modifier.size(26.dp)) }
-            Spacer(Modifier.width(16.dp))
-            Column(Modifier.weight(1f)) {
-                Text("New project", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp)
-                Text("Pick a shape, size and frame rate", color = Color(0xD9FFFFFF), fontSize = 13.sp, maxLines = 2)
-            }
-            Icon(Lucide.ChevronRight, null, tint = Color(0xCCFFFFFF), modifier = Modifier.size(22.dp))
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun ProjectCard(vm: EditorViewModel, p: ProjectSummary, onOpen: () -> Unit, onHold: () -> Unit) {
-    val view = androidx.compose.ui.platform.LocalView.current
-    val shape = RoundedCornerShape(16.dp)
-    Column(Modifier.clip(RoundedCornerShape(18.dp)).combinedClickable(onClick = onOpen, onLongClick = {
-        view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS); onHold()
-    }).padding(bottom = 4.dp)) {
-        Box(
-            Modifier.fillMaxWidth().aspectRatio(16f / 10f).shadow(10.dp, shape, ambientColor = Color.Black, spotColor = Color.Black)
-                .clip(shape).background(Color(0xFF07080A)).border(1.dp, Kit.Rim, shape),
-            contentAlignment = Alignment.Center,
-        ) {
-            ProjectCover(vm, p, Modifier.fillMaxHeight(0.82f))
-            Text(
-                p.meta.ratioLabel, color = Palette.Text, fontSize = 10.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.align(Alignment.TopStart).padding(7.dp).clip(RoundedCornerShape(6.dp)).background(Color(0xB3000000)).padding(horizontal = 6.dp, vertical = 2.dp),
-            )
-            Text(
-                clipLength(p.durationUs), color = Palette.Text, fontSize = 10.sp, fontFamily = FontFamily.Monospace,
-                modifier = Modifier.align(Alignment.BottomEnd).padding(7.dp).clip(RoundedCornerShape(6.dp)).background(Color(0xB3000000)).padding(horizontal = 6.dp, vertical = 2.dp),
-            )
-        }
-        Text(p.meta.name, color = Palette.Text, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp, start = 2.dp))
-        Text(
-            "${ago(p.modified)} · ${p.clips} clip${if (p.clips == 1) "" else "s"} · ${p.meta.fpsLabel} fps",
-            color = Palette.TextDim, fontSize = 11.sp, maxLines = 1, modifier = Modifier.padding(start = 2.dp),
-        )
-    }
 }
 
 /** The project's canvas, its own shape, with its first picture in it. */
@@ -306,8 +492,8 @@ private fun ProjectActions(vm: EditorViewModel, p: ProjectSummary?, modifier: Mo
         var confirm by remember(pr.id) { mutableStateOf(false) }
         val shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
         Column(
-            Modifier.fillMaxWidth().clip(shape).background(Kit.Sheet).border(1.dp, Kit.Hair, shape)
-                .pointerInput(Unit) { detectTapGestures { } }.navigationBarsPadding().imePadding().padding(bottom = 12.dp)
+            Modifier.widthIn(max = 560.dp).fillMaxWidth().clip(shape).background(Kit.Sheet).border(1.dp, Kit.Hair, shape)
+                .pointerInput(Unit) { detectTapGestures { } }.navigationBarsPadding().imePadding().verticalScroll(rememberScrollState()).padding(bottom = 12.dp)
         ) {
             KGrabber()
             // The project itself, so it is clear which one this is about.
@@ -330,10 +516,10 @@ private fun ProjectActions(vm: EditorViewModel, p: ProjectSummary?, modifier: Mo
                     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
                         BasicTextField(
                             newName, { newName = it.take(ProjectMeta.MAX_NAME) }, singleLine = true,
-                            textStyle = TextStyle(color = Kit.Text, fontSize = 17.sp, fontWeight = FontWeight.Medium), cursorBrush = SolidColor(Kit.Accent),
+                            textStyle = androidx.compose.material3.LocalTextStyle.current.copy(color = Kit.Text, fontSize = 17.sp, fontWeight = FontWeight.Medium), cursorBrush = SolidColor(Kit.Accent),
                             modifier = Modifier.weight(1f),
                         )
-                        Text("${newName.length}/${ProjectMeta.MAX_NAME}", color = Kit.Faint, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                        Text("${newName.length}/${ProjectMeta.MAX_NAME}", color = Kit.Faint, fontSize = 11.sp)
                     }
                 }
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -415,7 +601,7 @@ private val LoudnessNotes = listOf("The mix is left as it is", "YouTube, Spotify
  * under Advanced. Clips of another shape always fit the canvas whole; they can be placed and sized by hand on it.
  */
 @Composable
-fun ProjectSheet(open: Boolean, initial: ProjectMeta?, onClose: () -> Unit, onDone: (ProjectMeta) -> Unit, modifier: Modifier) {
+fun ProjectSheet(open: Boolean, initial: ProjectMeta?, onClose: () -> Unit, onDone: (ProjectMeta) -> Unit, modifier: Modifier) = InInter {
     // Back closes the sheet, not the app.
     androidx.activity.compose.BackHandler(open) { onClose() }
     if (open) Box(Modifier.fillMaxSize().background(Color(0xA6000000)).pointerInput(Unit) { detectTapGestures { onClose() } })
@@ -469,16 +655,17 @@ fun ProjectSheet(open: Boolean, initial: ProjectMeta?, onClose: () -> Unit, onDo
                             if (name.isEmpty()) Text(placeholder, color = Kit.Faint, fontSize = 18.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                             BasicTextField(
                                 name, { name = it.take(ProjectMeta.MAX_NAME) }, singleLine = true,
-                                textStyle = TextStyle(color = Kit.Text, fontSize = 18.sp, fontWeight = FontWeight.Medium), cursorBrush = SolidColor(Kit.Accent),
+                                textStyle = androidx.compose.material3.LocalTextStyle.current.copy(color = Kit.Text, fontSize = 18.sp, fontWeight = FontWeight.Medium), cursorBrush = SolidColor(Kit.Accent),
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
-                        Text("${name.length}/${ProjectMeta.MAX_NAME}", color = Kit.Faint, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                        Text("${name.length}/${ProjectMeta.MAX_NAME}", color = Kit.Faint, fontSize = 11.sp)
                     }
                 }
 
                 // What is being made, drawn to its shape, updating as it is chosen.
-                CanvasPreview(meta, bitDepth)
+                // (Left out on a short window, where the choices need the room.)
+                if (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp >= 480) CanvasPreview(meta, bitDepth)
 
                 KSection("Canvas")
                 Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -618,7 +805,7 @@ private fun CanvasPreview(meta: ProjectMeta, bitDepth: Int) {
         ) { Text(meta.ratioLabel, color = Kit.Accent, fontSize = 13.sp, fontWeight = FontWeight.Bold) }
         Row(Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             for (t in listOf("${meta.width} × ${meta.height}", "${meta.fpsLabel} fps", "$bitDepth-bit")) Text(
-                t, color = Kit.Text, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace,
+                t, color = Kit.Text, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.clip(CircleShape).background(Color(0x99000000)).border(1.dp, Kit.Hair, CircleShape).padding(horizontal = 9.dp, vertical = 3.dp),
             )
         }
@@ -640,7 +827,6 @@ private fun FoldNote(text: String) {
 private fun Note(text: String, mono: Boolean = false) {
     Text(
         text, color = if (text.startsWith("HDR at 8")) Palette.Accent else Palette.TextDim, fontSize = 11.sp,
-        fontFamily = if (mono) FontFamily.Monospace else FontFamily.Default,
         modifier = Modifier.padding(start = 22.dp, end = 20.dp, top = 6.dp),
     )
 }
@@ -656,7 +842,7 @@ private fun NumberField(value: String, hint: String, decimals: Boolean = false, 
         if (value.isEmpty()) Text(hint, color = Palette.TextDim, fontSize = 14.sp)
         BasicTextField(
             value, { t -> onChange(t.filter { it.isDigit() || (decimals && (it == '.' || it == ',')) }.take(if (decimals) 7 else 4)) }, singleLine = true,
-            textStyle = TextStyle(color = Palette.Text, fontSize = 14.sp, fontFamily = FontFamily.Monospace), cursorBrush = SolidColor(Palette.Accent),
+            textStyle = androidx.compose.material3.LocalTextStyle.current.copy(color = Palette.Text, fontSize = 14.sp), cursorBrush = SolidColor(Palette.Accent),
             keyboardOptions = KeyboardOptions(keyboardType = if (decimals) KeyboardType.Decimal else KeyboardType.Number),
             modifier = Modifier.fillMaxWidth(),
         )
